@@ -10,6 +10,12 @@ pub const WindowConfig = struct {
     width: u32 = 1280,
     height: u32 = 800,
     dark_titlebar: bool = true,
+    /// When true, removes the redundant Win32 caption bar via WM_NCCALCSIZE so the app's
+    /// unified top bar serves as the titlebar while keeping Windows 11 rounded corners & Snap.
+    custom_titlebar: bool = true,
+    /// Logical width of the left brand drag strip (HTCAPTION) in the custom top bar.
+    titlebar_height: f32 = 44.0,
+    titlebar_drag_left: f32 = 180.0,
 };
 
 /// Callback invoked by the Win32 `GetMessageW` loop on input/resize/paint events.
@@ -54,6 +60,18 @@ pub fn setClipboardText(text: []const u8) !void {
     } else {
         return error.UnsupportedPlatform;
     }
+}
+
+pub fn minimizeActiveWindow() void {
+    if (comptime is_supported) Win32Impl.minimizeActiveWindow();
+}
+
+pub fn toggleMaximizeActiveWindow() void {
+    if (comptime is_supported) Win32Impl.toggleMaximizeActiveWindow();
+}
+
+pub fn closeActiveWindow() void {
+    if (comptime is_supported) Win32Impl.closeActiveWindow();
 }
 
 // ============================================================================
@@ -186,6 +204,8 @@ const Win32Impl = struct {
     const WM_CLOSE: UINT = 0x0010;
     const WM_ERASEBKGND: UINT = 0x0014;
     const WM_SETCURSOR: UINT = 0x0020;
+    const WM_NCCALCSIZE: UINT = 0x0083;
+    const WM_NCHITTEST: UINT = 0x0084;
     const WM_KEYDOWN: UINT = 0x0100;
     const WM_CHAR: UINT = 0x0102;
     const WM_SYSKEYDOWN: UINT = 0x0104;
@@ -207,9 +227,28 @@ const Win32Impl = struct {
     const CS_DBLCLKS: UINT = 0x0008;
     const WS_OVERLAPPEDWINDOW: DWORD = 0x00CF0000;
     const CW_USEDEFAULT: INT = @bitCast(@as(u32, 0x80000000));
+    const SW_MAXIMIZE: INT = 3;
     const SW_SHOW: INT = 5;
+    const SW_MINIMIZE: INT = 6;
+    const SW_RESTORE: INT = 9;
     const GWLP_USERDATA: INT = -21;
     const HTCLIENT: LRESULT = 1;
+    const HTCAPTION: LRESULT = 2;
+    const HTLEFT: LRESULT = 10;
+    const HTRIGHT: LRESULT = 11;
+    const HTTOP: LRESULT = 12;
+    const HTTOPLEFT: LRESULT = 13;
+    const HTTOPRIGHT: LRESULT = 14;
+    const HTBOTTOM: LRESULT = 15;
+    const HTBOTTOMLEFT: LRESULT = 16;
+    const HTBOTTOMRIGHT: LRESULT = 17;
+    const SWP_NOMOVE: UINT = 0x0002;
+    const SWP_NOZORDER: UINT = 0x0004;
+    const SWP_FRAMECHANGED: UINT = 0x0020;
+    const SM_CXSCREEN: INT = 0;
+    const SM_CYSCREEN: INT = 1;
+    const SM_CXFRAME: INT = 32;
+    const SM_CXPADDEDBORDER: INT = 92;
     const LOGPIXELSX: INT = 88;
     const CF_UNICODETEXT: UINT = 13;
     const GMEM_MOVEABLE: UINT = 0x0002;
@@ -593,6 +632,11 @@ const Win32Impl = struct {
     extern "user32" fn BeginPaint(hWnd: HWND, lpPaint: *PAINTSTRUCT) callconv(.winapi) ?HDC;
     extern "user32" fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) callconv(.winapi) BOOL;
     extern "user32" fn GetClientRect(hWnd: HWND, lpRect: *RECT) callconv(.winapi) BOOL;
+    extern "user32" fn GetWindowRect(hWnd: HWND, lpRect: *RECT) callconv(.winapi) BOOL;
+    extern "user32" fn SetWindowPos(hWnd: HWND, hWndInsertAfter: ?HWND, X: INT, Y: INT, cx: INT, cy: INT, uFlags: UINT) callconv(.winapi) BOOL;
+    extern "user32" fn IsZoomed(hWnd: HWND) callconv(.winapi) BOOL;
+    extern "user32" fn GetSystemMetrics(nIndex: INT) callconv(.winapi) INT;
+    extern "user32" fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) callconv(.winapi) BOOL;
     extern "user32" fn AdjustWindowRectEx(lpRect: *RECT, dwStyle: DWORD, bMenu: BOOL, dwExStyle: DWORD) callconv(.winapi) BOOL;
     extern "user32" fn SetWindowLongPtrW(hWnd: HWND, nIndex: INT, dwNewLong: isize) callconv(.winapi) isize;
     extern "user32" fn GetWindowLongPtrW(hWnd: HWND, nIndex: INT) callconv(.winapi) isize;
@@ -1322,11 +1366,30 @@ const Win32Impl = struct {
     // Win32 Window, 0%-Idle-CPU GetMessageW Loop, Input & IME Translation
     // ------------------------------------------------------------------------
 
+    var active_hwnd: ?HWND = null;
+
+    pub fn minimizeActiveWindow() void {
+        if (active_hwnd) |hwnd| _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
+
+    pub fn toggleMaximizeActiveWindow() void {
+        if (active_hwnd) |hwnd| {
+            _ = ShowWindow(hwnd, if (IsZoomed(hwnd) != 0) SW_RESTORE else SW_MAXIMIZE);
+        }
+    }
+
+    pub fn closeActiveWindow() void {
+        if (active_hwnd) |hwnd| _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+
     const WindowState = struct {
         allocator: std.mem.Allocator,
         hwnd: HWND,
         d3d: Backend,
         scale_factor: f32,
+        custom_titlebar: bool,
+        titlebar_height: f32,
+        titlebar_drag_left: f32,
         userdata: *anyopaque,
         callback: FrameCallback,
         high_surrogate: u16 = 0,
@@ -1361,7 +1424,28 @@ const Win32Impl = struct {
         _ = set_attr(hwnd, 20, &enabled, @sizeOf(BOOL)); // DWMWA_USE_IMMERSIVE_DARK_MODE
     }
 
+    fn enableCustomTitlebarFrame(hwnd: HWND) void {
+        const dwm = LoadLibraryW(std.unicode.utf8ToUtf16LeStringLiteral("dwmapi.dll")) orelse return;
+        const MARGINS = extern struct { cxLeftWidth: INT, cxRightWidth: INT, cyTopHeight: INT, cyBottomHeight: INT };
+        const FnType = *const fn (HWND, *const MARGINS) callconv(.winapi) HRESULT;
+        const raw = GetProcAddress(dwm, "DwmExtendFrameIntoClientArea") orelse return;
+        const extend_fn: FnType = @ptrCast(@alignCast(raw));
+        // 1px top glass extension preserves native Windows 11 rounded corners and drop shadow
+        // while WM_NCCALCSIZE removes the redundant system caption bar.
+        const margins = MARGINS{ .cxLeftWidth = 0, .cxRightWidth = 0, .cyTopHeight = 1, .cyBottomHeight = 0 };
+        _ = extend_fn(hwnd, &margins);
+    }
+
     fn queryScaleFactor(hwnd: HWND) f32 {
+        // Prefer Win10+ per-monitor GetDpiForWindow for accurate multi-monitor HiDPI scaling.
+        if (GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("user32.dll"))) |u32_mod| {
+            const FnType = *const fn (HWND) callconv(.winapi) UINT;
+            if (GetProcAddress(u32_mod, "GetDpiForWindow")) |raw| {
+                const get_dpi: FnType = @ptrCast(@alignCast(raw));
+                const dpi = get_dpi(hwnd);
+                if (dpi >= 48 and dpi <= 960) return @as(f32, @floatFromInt(dpi)) / 96.0;
+            }
+        }
         const hdc = GetDC(hwnd) orelse return 1.0;
         defer _ = ReleaseDC(hwnd, hdc);
         const dpi = GetDeviceCaps(hdc, LOGPIXELSX);
@@ -1438,6 +1522,56 @@ const Win32Impl = struct {
         if (st) |s| {
             switch (msg) {
                 WM_ERASEBKGND => return 1,
+                WM_NCCALCSIZE => {
+                    if (s.custom_titlebar and wp != 0) {
+                        if (IsZoomed(hwnd) != 0) {
+                            const rect_ptr: *RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
+                            const pad = GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+                            rect_ptr.left += pad;
+                            rect_ptr.top += pad;
+                            rect_ptr.right -= pad;
+                            rect_ptr.bottom -= pad;
+                        }
+                        return 0;
+                    }
+                },
+                WM_NCHITTEST => {
+                    if (s.custom_titlebar) {
+                        var wr: RECT = undefined;
+                        if (GetWindowRect(hwnd, &wr) != 0) {
+                            const raw_lp: usize = @bitCast(lp);
+                            const sx: i32 = @as(i16, @bitCast(@as(u16, @truncate(raw_lp & 0xFFFF))));
+                            const sy: i32 = @as(i16, @bitCast(@as(u16, @truncate((raw_lp >> 16) & 0xFFFF))));
+                            const rx = sx - wr.left;
+                            const ry = sy - wr.top;
+                            const w = wr.right - wr.left;
+                            const h = wr.bottom - wr.top;
+                            const border: i32 = @max(5, @as(i32, @intFromFloat(@ceil(6.0 * s.scale_factor))));
+
+                            if (IsZoomed(hwnd) == 0) {
+                                const on_left = rx < border;
+                                const on_right = rx >= w - border;
+                                const on_top = ry < border;
+                                const on_bottom = ry >= h - border;
+                                if (on_top and on_left) return HTTOPLEFT;
+                                if (on_top and on_right) return HTTOPRIGHT;
+                                if (on_bottom and on_left) return HTBOTTOMLEFT;
+                                if (on_bottom and on_right) return HTBOTTOMRIGHT;
+                                if (on_left) return HTLEFT;
+                                if (on_right) return HTRIGHT;
+                                if (on_top) return HTTOP;
+                                if (on_bottom) return HTBOTTOM;
+                            }
+
+                            const tb_h: i32 = @intFromFloat(s.titlebar_height * s.scale_factor);
+                            const drag_w: i32 = @intFromFloat(s.titlebar_drag_left * s.scale_factor);
+                            if (ry >= 0 and ry < tb_h and rx >= 0 and rx < drag_w) {
+                                return HTCAPTION;
+                            }
+                            return HTCLIENT;
+                        }
+                    }
+                },
                 WM_PAINT => {
                     var ps: PAINTSTRUCT = undefined;
                     _ = BeginPaint(hwnd, &ps);
@@ -1648,24 +1782,41 @@ const Win32Impl = struct {
         ) orelse return error.Win32CreateWindowFailed;
 
         if (config.dark_titlebar) enableDarkTitlebar(hwnd);
+        if (config.custom_titlebar) enableCustomTitlebarFrame(hwnd);
 
         const scale = queryScaleFactor(hwnd);
-        var client: RECT = .{ .left = 0, .top = 0, .right = @intCast(config.width), .bottom = @intCast(config.height) };
-        _ = GetClientRect(hwnd, &client);
-        const phys_w: u32 = @max(1, @as(u32, @intCast(@max(1, client.right - client.left))));
-        const phys_h: u32 = @max(1, @as(u32, @intCast(@max(1, client.bottom - client.top))));
+        const scr_w = GetSystemMetrics(SM_CXSCREEN);
+        const scr_h = GetSystemMetrics(SM_CYSCREEN);
+        const target_phys_w: INT = @intFromFloat(@round(@as(f32, @floatFromInt(@max(1, config.width))) * scale));
+        const target_phys_h: INT = @intFromFloat(@round(@as(f32, @floatFromInt(@max(1, config.height))) * scale));
+        const clamped_w = if (scr_w > 640) @min(target_phys_w, scr_w - 64) else target_phys_w;
+        const clamped_h = if (scr_h > 480) @min(target_phys_h, scr_h - 80) else target_phys_h;
 
         var state = WindowState{
             .allocator = allocator,
             .hwnd = hwnd,
-            .d3d = try Backend.init(allocator, hwnd, phys_w, phys_h, scale),
+            .d3d = try Backend.init(allocator, hwnd, @max(1, @as(u32, @intCast(clamped_w))), @max(1, @as(u32, @intCast(clamped_h))), scale),
             .scale_factor = scale,
+            .custom_titlebar = config.custom_titlebar,
+            .titlebar_height = config.titlebar_height,
+            .titlebar_drag_left = config.titlebar_drag_left,
             .userdata = userdata,
             .callback = callback,
         };
         defer state.d3d.deinit();
+        active_hwnd = hwnd;
+        defer active_hwnd = null;
         _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, @bitCast(@intFromPtr(&state)));
         defer _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+
+        // Apply HiDPI physical dimensions and trigger WM_NCCALCSIZE so custom_titlebar takes effect cleanly.
+        _ = SetWindowPos(hwnd, null, 0, 0, clamped_w, clamped_h, SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+
+        var client: RECT = .{ .left = 0, .top = 0, .right = clamped_w, .bottom = clamped_h };
+        _ = GetClientRect(hwnd, &client);
+        const phys_w: u32 = @max(1, @as(u32, @intCast(@max(1, client.right - client.left))));
+        const phys_h: u32 = @max(1, @as(u32, @intCast(@max(1, client.bottom - client.top))));
+        try state.d3d.resize(phys_w, phys_h, scale);
 
         // Initial resize notification + first paint.
         state.dispatch(.{ .resize = .{

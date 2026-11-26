@@ -46,6 +46,9 @@ pub fn build(b: *std.Build) void {
         .name = "zgpui-workbench",
         .root_module = workbench_mod,
     });
+    if (target.result.os.tag == .windows) {
+        workbench_exe.subsystem = .windows;
+    }
     b.installArtifact(workbench_exe);
 
     const run_workbench = b.addRunArtifact(workbench_exe);
@@ -83,6 +86,7 @@ pub fn build(b: *std.Build) void {
         .name = "zgpui-workbench-win64",
         .root_module = win_wb_mod,
     });
+    win_exe.subsystem = .windows;
     const install_win = b.addInstallArtifact(win_exe, .{});
     b.step("windows", "Cross-compile native Windows x86_64 Win32+D3D11 executable").dependOn(&install_win.step);
 

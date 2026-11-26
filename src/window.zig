@@ -207,6 +207,7 @@ pub const Window = struct {
 
         const phys_w: u32 = @intFromFloat(std.math.clamp(@ceil(safe_size.width * safe_scale), 1.0, 16384.0));
         const phys_h: u32 = @intFromFloat(std.math.clamp(@ceil(safe_size.height * safe_scale), 1.0, 16384.0));
+        win.text_system.setScaleFactor(safe_scale);
         try win.gpu_backend.resize(phys_w, phys_h, safe_scale);
 
         return win;
@@ -716,6 +717,7 @@ pub const Window = struct {
                     self.scale_factor;
                 self.viewport_size = .{ .width = safe_w, .height = safe_h };
                 self.scale_factor = safe_scale;
+                self.text_system.setScaleFactor(safe_scale);
                 const phys_w: u32 = @intFromFloat(std.math.clamp(@ceil(safe_w * safe_scale), 1.0, 16384.0));
                 const phys_h: u32 = @intFromFloat(std.math.clamp(@ceil(safe_h * safe_scale), 1.0, 16384.0));
                 try self.gpu_backend.resize(phys_w, phys_h, safe_scale);

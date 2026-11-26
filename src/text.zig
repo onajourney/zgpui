@@ -125,6 +125,10 @@ pub const TextSystem = struct {
     cache_hits: u64 = 0,
     cache_misses: u64 = 0,
 
+    // HiDPI display scale factor: glyphs rasterize at `font_size * scale_factor` physical pixels
+    // while layout metrics remain in logical pixels so text stays 1:1 pixel-crisp on 125%/150%/200% displays.
+    scale_factor: f32 = 1.0,
+
     pub fn init(allocator: std.mem.Allocator) !TextSystem {
         return initWithAtlasConfig(allocator, .{});
     }
@@ -346,6 +350,7 @@ pub const TextSystem = struct {
         font_size: f32,
         size_qpx: u16,
     ) !void {
+        _ = size_qpx;
         var attempt: u8 = 0;
         while (attempt < 2) : (attempt += 1) {
             const gen_before = self.atlas.mono.generation;
@@ -398,24 +403,31 @@ pub const TextSystem = struct {
                     }
                 }
 
+                const scale = self.scale_factor;
+                const phys_size = sanitizeFontSize(font_size * scale);
+                const phys_qpx = sizeQuarterPx(phys_size);
                 const gkey = GlyphKey{
                     .font_id = font_id,
                     .codepoint = cp,
-                    .size_quarter_px = size_qpx,
+                    .size_quarter_px = phys_qpx,
                 };
 
-                const cached = try self.getOrRasterizeGlyph(gkey, font_opt, gid, cp, font_size);
+                const cached = try self.getOrRasterizeGlyph(gkey, font_opt, gid, cp, phys_size);
+                const logical_adv = if (scale > 1.001 or scale < 0.999)
+                    self.computeAdvance(font_opt, gid, font_size)
+                else
+                    cached.advance_x;
 
                 try slot.glyphs_buf.append(self.allocator, .{
                     .codepoint = cp,
                     .glyph_id = gid,
                     .x_offset = pen_x,
-                    .advance_x = cached.advance_x,
+                    .advance_x = logical_adv,
                     .byte_index = i,
                     .byte_len = blen,
                     .tile = cached.tile,
                 });
-                pen_x += cached.advance_x;
+                pen_x += logical_adv;
                 prev_gid = gid;
                 i += blen;
             }
@@ -556,8 +568,8 @@ pub const TextSystem = struct {
         if (!color.isVisible() or mask.bounds.isEmpty()) {
             return .{ .width = line.width, .height = line.line_height };
         }
-        const baseline_y = @floor(origin.y + line.ascent);
-        try emitShapedLineSprites(scene, origin.x, baseline_y, mask, line, color, self.atlas.mono.generation);
+        const baseline_y = origin.y + line.ascent;
+        try emitShapedLineSprites(scene, origin.x, baseline_y, mask, line, color, self.atlas.mono.generation, self.scale_factor);
         return .{ .width = line.width, .height = line.line_height };
     }
 
@@ -575,14 +587,14 @@ pub const TextSystem = struct {
         if (runs.len == 0) {
             return .{ .width = 0, .height = base.line_height };
         }
-        const baseline_y = @floor(origin.y + base.ascent);
+        const baseline_y = origin.y + base.ascent;
         var pen_x = origin.x;
 
         for (runs) |run| {
             const rfont = run.font_id orelse font_id;
             const line = try self.shapeLine(run.text, rfont, font_size);
             if (run.color.isVisible() and !mask.bounds.isEmpty()) {
-                try emitShapedLineSprites(scene, pen_x, baseline_y, mask, line, run.color, self.atlas.mono.generation);
+                try emitShapedLineSprites(scene, pen_x, baseline_y, mask, line, run.color, self.atlas.mono.generation, self.scale_factor);
             }
             if ((run.underline or run.wavy_underline) and line.width > 0.0 and !mask.bounds.isEmpty()) {
                 const ucolor = run.underline_color orelse run.color;
@@ -609,6 +621,14 @@ pub const TextSystem = struct {
         if (self.atlas.pendingUpload(.polychrome)) |up| {
             try g.uploadAtlas(up);
             self.atlas.markUploaded(.polychrome);
+        }
+    }
+
+    pub fn setScaleFactor(self: *TextSystem, scale: f32) void {
+        const safe = if (std.math.isFinite(scale) and scale > 0.0 and scale <= 16.0) scale else 1.0;
+        if (@abs(safe - self.scale_factor) > 0.001) {
+            self.scale_factor = safe;
+            self.invalidateCache();
         }
     }
 
@@ -639,14 +659,23 @@ fn emitShapedLineSprites(
     line: *const ShapedLine,
     color: Rgba,
     live_gen: u32,
+    scale_factor: f32,
 ) !void {
+    const scale = if (std.math.isFinite(scale_factor) and scale_factor > 0.0) scale_factor else 1.0;
+    const inv = 1.0 / scale;
+    const snapped_base_phys = @floor(baseline_y * scale);
     for (line.glyphs) |g| {
         if (g.tile.width == 0 or g.tile.height == 0) continue;
         if (g.tile.generation != live_gen) continue;
-        const gx = @floor(start_x + g.x_offset) + @as(f32, @floatFromInt(g.tile.bearing_x));
-        const gy = baseline_y - @as(f32, @floatFromInt(g.tile.bearing_y));
+        const gx = (@floor((start_x + g.x_offset) * scale) + @as(f32, @floatFromInt(g.tile.bearing_x))) * inv;
+        const gy = (snapped_base_phys - @as(f32, @floatFromInt(g.tile.bearing_y))) * inv;
         try scene.insertMonochromeSprite(.{
-            .bounds = Bounds.init(gx, gy, @floatFromInt(g.tile.width), @floatFromInt(g.tile.height)),
+            .bounds = Bounds.init(
+                gx,
+                gy,
+                @as(f32, @floatFromInt(g.tile.width)) * inv,
+                @as(f32, @floatFromInt(g.tile.height)) * inv,
+            ),
             .content_mask = mask,
             .tile = g.tile,
             .color = color,

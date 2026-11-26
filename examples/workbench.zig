@@ -51,6 +51,9 @@ const EVENT_SCROLL_ID: u64 = 0x5255_5454_0001;
 // Stable element IDs for interactive click/hover dispatch.
 const ID_THEME_TOGGLE: u64 = 1001;
 const ID_PALETTE_BTN: u64 = 1002;
+const ID_WIN_MIN: u64 = 1003;
+const ID_WIN_MAX: u64 = 1004;
+const ID_WIN_CLOSE: u64 = 1005;
 const ID_TAB_BASE: u64 = 2000;
 const ID_TREE_BASE: u64 = 3000;
 const ID_PALETTE_ITEM_BASE: u64 = 4000;
@@ -633,6 +636,11 @@ pub const WorkbenchApp = struct {
 
     fn onKeyDown(ctx: ?*anyopaque, ks: Keystroke, win: *Window) bool {
         const self: *WorkbenchApp = @ptrCast(@alignCast(ctx orelse return false));
+        // Printable characters and Space are delivered accurately (shifted, localized, IME)
+        // via `InputEvent.text_input` on both Win32 (`WM_CHAR`) and Wayland (`wl_keyboard`).
+        const is_plain_text = (ks.key == .char or ks.key == .space) and
+            !ks.modifiers.ctrl and !ks.modifiers.alt and !ks.modifiers.meta;
+        if (is_plain_text) return false;
         if (self.palette_open) {
             const handled = self.palette_input.handleKeystroke(ks);
             if (handled) {
@@ -678,6 +686,16 @@ pub const WorkbenchApp = struct {
     fn onBackdropClick(ctx: ?*anyopaque, _: ClickEvent, win: *Window) void {
         const self: *WorkbenchApp = @ptrCast(@alignCast(ctx orelse return));
         self.setPaletteOpen(false, win);
+    }
+
+    fn onWinControlClick(_: ?*anyopaque, ev: ClickEvent, _: *Window) void {
+        if (ev.element_id == ID_WIN_MIN) {
+            d3d11_mod.minimizeActiveWindow();
+        } else if (ev.element_id == ID_WIN_MAX) {
+            d3d11_mod.toggleMaximizeActiveWindow();
+        } else if (ev.element_id == ID_WIN_CLOSE) {
+            d3d11_mod.closeActiveWindow();
+        }
     }
 
     fn onTabOrTreeClick(ctx: ?*anyopaque, ev: ClickEvent, win: *Window) void {
@@ -889,6 +907,57 @@ pub const WorkbenchApp = struct {
         _ = pill.child(try win.icon(self.icons.check, 12, 12));
         _ = pill.child((try win.text("120fps · 0 alloc/frame · 100,000 rows", .mono_bold, 11.5, theme.emerald)).shrink0());
         _ = right.child(pill);
+
+        // Native-styled window controls on Windows when using unified custom titlebar (no extra OS caption bar).
+        if (comptime builtin.os.tag == .windows) {
+            var win_ctrls = (try win.div())
+                .flexRow()
+                .itemsCenter()
+                .gap(2)
+                .pl(8)
+                .borderLeft(1, theme.border);
+
+            var min_btn = (try win.div())
+                .id(ID_WIN_MIN)
+                .flexRow()
+                .itemsCenter()
+                .justifyCenter()
+                .w(30)
+                .h(26)
+                .rounded(5)
+                .hoverBg(theme.bg_hover)
+                .onClick(self, onWinControlClick);
+            _ = min_btn.child((try win.div()).w(10).h(1.5).bg(theme.text_secondary));
+            _ = win_ctrls.child(min_btn);
+
+            var max_btn = (try win.div())
+                .id(ID_WIN_MAX)
+                .flexRow()
+                .itemsCenter()
+                .justifyCenter()
+                .w(30)
+                .h(26)
+                .rounded(5)
+                .hoverBg(theme.bg_hover)
+                .onClick(self, onWinControlClick);
+            _ = max_btn.child((try win.div()).w(9).h(9).rounded(1.5).border(1.2, theme.text_secondary));
+            _ = win_ctrls.child(max_btn);
+
+            var close_btn = (try win.div())
+                .id(ID_WIN_CLOSE)
+                .flexRow()
+                .itemsCenter()
+                .justifyCenter()
+                .w(30)
+                .h(26)
+                .rounded(5)
+                .hoverBg(theme.coral.withAlpha(0.85))
+                .onClick(self, onWinControlClick);
+            _ = close_btn.child(try win.icon(self.icons.close, 10, 10));
+            _ = win_ctrls.child(close_btn);
+
+            _ = right.child(win_ctrls);
+        }
 
         _ = bar.child(right);
         return bar.intoElement();
