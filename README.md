@@ -47,6 +47,34 @@ L9  root (public library re-export barrel)   x   x   x   x   x   x   x   x   x  
 
 > Verified automatically on every `zig build test` run via Tarjan SCC + Kahn topological sort over all `21` `src/*.zig` library modules (`0` strongly connected components of size `> 1`).
 
+```mermaid
+flowchart BT
+    L0["L0: types, png"]
+    L1["L1: scene, entity, focus, layout, ttf, editor, wayland"]
+    L2["L2: gpu, shaders"]
+    L3["L3: atlas, soft_gpu, d3d11_win32"]
+    L4["L4: text (pure-metric + scale_q64 LRU)"]
+    L5a["L5: app (shared EntityStore + TextSystem)"]
+    L5b["L5: frame (FrameContext)"]
+    L6["L6: element (Div, Text, VirtualList, Overlay)"]
+    L7["L7: window (App -> Window bind, hitTestChrome)"]
+    L8["L8: test_platform"]
+    L9["L9: root (public barrel)"]
+
+    L1 --> L0
+    L2 --> L1
+    L3 --> L2
+    L4 --> L3
+    L5a --> L4
+    L5b --> L4
+    L6 --> L5b
+    L7 --> L5a
+    L7 --> L5b
+    L7 --> L6
+    L8 --> L7
+    L9 --> L8
+```
+
 ---
 
 ## Current Scope & Limitations (Implemented vs Planned)
