@@ -1,0 +1,9 @@
+zig-out/
+.zig-cache/
+dist/
+*.exe
+*.obj
+*.mp4
+*.raw
+*.rgba
+.DS_Store
