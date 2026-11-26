@@ -9,6 +9,8 @@ const ttf_mod = @import("ttf.zig");
 const atlas_mod = @import("atlas.zig");
 const text_mod = @import("text.zig");
 const editor_mod = @import("editor.zig");
+const app_mod = @import("app.zig");
+const frame_mod = @import("frame.zig");
 const element_mod = @import("element.zig");
 const window_mod = @import("window.zig");
 const test_platform = @import("test_platform.zig");
@@ -944,8 +946,9 @@ test "fuzz: 50-frame steady-state 0-alloc gate with 100k VirtualList, scrolling,
         show_palette: bool = false,
         rendered_rows_last: usize = 0,
 
-        fn renderRow(raw_ctx: ?*anyopaque, row_index: usize, win: *window_mod.Window) !*element_mod.Element {
+        fn renderRow(raw_ctx: ?*anyopaque, row_index: usize, frame: *frame_mod.FrameContext) !*element_mod.Element {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            const u = element_mod.ui(frame);
             self.rendered_rows_last += 1;
             const bg = if (self.dark_theme)
                 (if (row_index % 2 == 0) types.Rgba.fromHex(0x1B2028) else types.Rgba.fromHex(0x202630))
@@ -962,7 +965,7 @@ test "fuzz: 50-frame steady-state 0-alloc gate with 100k VirtualList, scrolling,
                 1 => types.Rgba.fromHex(0xE5C07B),
                 else => types.Rgba.fromHex(0xE06C75),
             };
-            const row = (try win.div())
+            const row = (try u.div())
                 .id(row_index + 1)
                 .flexRow()
                 .wFull()
@@ -971,8 +974,8 @@ test "fuzz: 50-frame steady-state 0-alloc gate with 100k VirtualList, scrolling,
                 .gap(8)
                 .itemsCenter()
                 .bg(bg)
-                .child(try win.text(sev_txt, .mono_bold, 12, sev_col))
-                .child(try win.text("steady_row_payload", .mono, 12, fg));
+                .child(try u.text(sev_txt, .mono_bold, 12, sev_col))
+                .child(try u.text("steady_row_payload", .mono, 12, fg));
             return row.intoElement();
         }
 
@@ -1179,24 +1182,24 @@ test "fuzz: Window HiDPI 2x scale resizes GPU backend to physical pixels without
     const alloc = std.testing.allocator;
     var soft = try soft_gpu_mod.SoftGpu.init(alloc, 100, 100);
     defer soft.deinit();
-    var ts = try text_mod.TextSystem.init(alloc);
-    defer ts.deinit();
+    var zgpui_app = try app_mod.App.init(alloc);
+    defer zgpui_app.deinit();
 
     // Logical 200x100 window at 2.0 scale -> physical framebuffer must be 400x200!
-    var win = try window_mod.Window.init(alloc, .{ .width = 200, .height = 100 }, 2.0, soft.gpu(), &ts);
+    var win = try window_mod.Window.init(alloc, &zgpui_app, .{ .width = 200, .height = 100 }, 2.0, soft.gpu());
     defer win.deinit();
 
     try std.testing.expectEqual(@as(u32, 400), soft.width);
     try std.testing.expectEqual(@as(u32, 200), soft.height);
 
     // Draw a full-viewport green quad -> bottom-right corner at physical (395, 195) must be green!
-    const App = struct {
+    const View = struct {
         fn build(_: *@This(), w: *window_mod.Window) !element_mod.Div {
             return (try w.div()).wFull().hFull().bg(types.Rgba.fromHex(0x00FF00));
         }
     };
-    var app = App{};
-    try win.renderFrame(&app, App.build);
+    var view = View{};
+    try win.renderFrame(&view, View.build);
     try std.testing.expectEqual([4]u8{ 0x00, 0xFF, 0x00, 0xFF }, soft.pixelAt(395, 195));
 
     // Also test resize event at 1.5x scale: logical 200x100 -> physical 300x150!
@@ -1221,7 +1224,7 @@ test "fuzz: nested AnchoredOverlay stress (20 nested overlays + 32 top-level gro
             clicks: usize = 0,
             last_id: u64 = 0,
 
-            fn onClick(raw_ctx: ?*anyopaque, ev: window_mod.ClickEvent, _: *window_mod.Window) void {
+            fn onClick(raw_ctx: ?*anyopaque, ev: frame_mod.ClickEvent, _: *frame_mod.FrameContext) void {
                 const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
                 self.clicks += 1;
                 self.last_id = ev.element_id;
@@ -1270,7 +1273,7 @@ test "fuzz: nested AnchoredOverlay stress (20 nested overlays + 32 top-level gro
         const State = struct {
             nested_clicks: usize = 0,
 
-            fn onNested(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+            fn onNested(raw_ctx: ?*anyopaque, _: frame_mod.ClickEvent, _: *frame_mod.FrameContext) void {
                 const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
                 self.nested_clicks += 1;
             }
@@ -1322,7 +1325,7 @@ test "fuzz: frame-arena hitbox callback ctx survives endFrame() into dispatchInp
         hits: usize = 0,
         magic_ok: bool = false,
 
-        fn onArenaClick(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+        fn onArenaClick(raw_ctx: ?*anyopaque, _: frame_mod.ClickEvent, _: *frame_mod.FrameContext) void {
             const ctx: *ArenaClickCtx = @ptrCast(@alignCast(raw_ctx.?));
             if (ctx.magic == MAGIC) {
                 ctx.magic_ok.* = true;
@@ -1374,15 +1377,15 @@ test "fuzz: stable element_id click survives tree reorder & mismatched press/rel
         a_clicks: usize = 0,
         b_clicks: usize = 0,
 
-        fn onChip(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+        fn onChip(raw_ctx: ?*anyopaque, _: frame_mod.ClickEvent, _: *frame_mod.FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
             self.chip_clicks += 1;
         }
-        fn onA(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+        fn onA(raw_ctx: ?*anyopaque, _: frame_mod.ClickEvent, _: *frame_mod.FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
             self.a_clicks += 1;
         }
-        fn onB(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+        fn onB(raw_ctx: ?*anyopaque, _: frame_mod.ClickEvent, _: *frame_mod.FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
             self.b_clicks += 1;
         }
@@ -1433,11 +1436,11 @@ test "fuzz: stable element_id click survives tree reorder & mismatched press/rel
             a_enters: usize = 0,
             a_leaves: usize = 0,
 
-            fn onX(raw_ctx: ?*anyopaque, ev: window_mod.HoverEvent, _: *window_mod.Window) void {
+            fn onX(raw_ctx: ?*anyopaque, ev: frame_mod.HoverEvent, _: *frame_mod.FrameContext) void {
                 const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
                 if (ev.hovered) self.x_enters += 1 else self.x_leaves += 1;
             }
-            fn onA(raw_ctx: ?*anyopaque, ev: window_mod.HoverEvent, _: *window_mod.Window) void {
+            fn onA(raw_ctx: ?*anyopaque, ev: frame_mod.HoverEvent, _: *frame_mod.FrameContext) void {
                 const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
                 if (ev.hovered) self.a_enters += 1 else self.a_leaves += 1;
             }
@@ -1477,15 +1480,15 @@ test "fuzz: stacked modal overlays (z=100, z=101) block click-through cleanly & 
             upper_backdrop_clicks: usize = 0,
             upper_card_clicks: usize = 0,
 
-            fn onLower(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+            fn onLower(raw_ctx: ?*anyopaque, _: frame_mod.ClickEvent, _: *frame_mod.FrameContext) void {
                 const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
                 self.lower_card_clicks += 1;
             }
-            fn onUpperBackdrop(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+            fn onUpperBackdrop(raw_ctx: ?*anyopaque, _: frame_mod.ClickEvent, _: *frame_mod.FrameContext) void {
                 const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
                 self.upper_backdrop_clicks += 1;
             }
-            fn onUpperCard(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+            fn onUpperCard(raw_ctx: ?*anyopaque, _: frame_mod.ClickEvent, _: *frame_mod.FrameContext) void {
                 const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
                 self.upper_card_clicks += 1;
             }
@@ -1535,7 +1538,7 @@ test "fuzz: stacked modal overlays (z=100, z=101) block click-through cleanly & 
     {
         const MaxZState = struct {
             clicks: usize = 0,
-            fn onClick(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+            fn onClick(raw_ctx: ?*anyopaque, _: frame_mod.ClickEvent, _: *frame_mod.FrameContext) void {
                 const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
                 self.clicks += 1;
             }
@@ -1745,4 +1748,571 @@ test "fuzz: mid-frame GlyphAtlas overflow growth and fixed-cap deferral never co
         try sc.finish();
         try std.testing.expectEqual(@as(usize, 2), sc.stats().monochrome_sprites);
     }
+}
+
+// =============================================================================
+// 9. v0.2.0 MIT Axiomatic Design Decoupling & Invariant Suite
+// =============================================================================
+
+test "fuzz: v0.2.0 strict zero-cycle import DAG invariant across all src/*.zig library modules" {
+    const alloc = std.testing.allocator;
+
+    var dir = try std.Io.Dir.cwd().openDir(std.testing.io, "src", .{ .iterate = true });
+    defer dir.close(std.testing.io);
+
+    var mod_names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (mod_names.items) |name| alloc.free(name);
+        mod_names.deinit(alloc);
+    }
+
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
+        // Exclude test harness drivers; verify the entire library module graph.
+        if (std.mem.eql(u8, entry.name, "all_test.zig") or std.mem.eql(u8, entry.name, "fuzz_test.zig")) continue;
+        try mod_names.append(alloc, try alloc.dupe(u8, entry.name));
+    }
+
+    // Must discover all 21 v0.2.0 library modules (sanity guard against empty/misconfigured cwd).
+    try std.testing.expect(mod_names.items.len >= 21);
+
+    // Deterministic sort for reproducible topological verification.
+    std.mem.sort([]u8, mod_names.items, {}, struct {
+        fn less(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+
+    const n = mod_names.items.len;
+    const adj = try alloc.alloc(bool, n * n);
+    defer alloc.free(adj);
+    @memset(adj, false);
+
+    // Parse every active `@import("<target>.zig")` outside comments and string literals.
+    for (mod_names.items, 0..) |fname, u| {
+        const file = try dir.openFile(std.testing.io, fname, .{});
+        defer file.close(std.testing.io);
+        const len: usize = @intCast(try file.length(std.testing.io));
+        const src = try alloc.alloc(u8, len);
+        defer alloc.free(src);
+        const nread = try file.readPositionalAll(std.testing.io, src, 0);
+        const bytes = src[0..nread];
+
+        var line_it = std.mem.splitScalar(u8, bytes, '\n');
+        while (line_it.next()) |raw_line| {
+            const trimmed = std.mem.trimStart(u8, raw_line, " \t\r");
+            // Skip comments and multiline string literals (`\\...`).
+            if (std.mem.startsWith(u8, trimmed, "//") or std.mem.startsWith(u8, trimmed, "\\\\")) continue;
+
+            // Strip trailing line comment outside quotes.
+            var in_str = false;
+            var esc = false;
+            var code_end: usize = trimmed.len;
+            for (trimmed, 0..) |ch, idx| {
+                if (esc) {
+                    esc = false;
+                    continue;
+                }
+                if (in_str) {
+                    if (ch == '\\') {
+                        esc = true;
+                    } else if (ch == '"') {
+                        in_str = false;
+                    }
+                } else {
+                    if (ch == '"') {
+                        in_str = true;
+                    } else if (ch == '/' and idx + 1 < trimmed.len and trimmed[idx + 1] == '/') {
+                        code_end = idx;
+                        break;
+                    }
+                }
+            }
+            const code = trimmed[0..code_end];
+
+            var pos: usize = 0;
+            const needle = "@import(\"";
+            while (std.mem.indexOfPos(u8, code, pos, needle)) |hit| {
+                // Ensure `@import("` is not inside a string literal by counting unescaped `"` before `hit`.
+                var quotes: usize = 0;
+                var q_esc = false;
+                for (code[0..hit]) |ch| {
+                    if (q_esc) {
+                        q_esc = false;
+                    } else if (ch == '\\') {
+                        q_esc = true;
+                    } else if (ch == '"') {
+                        quotes += 1;
+                    }
+                }
+                const start = hit + needle.len;
+                if (quotes % 2 == 0) {
+                    if (std.mem.indexOfScalarPos(u8, code, start, '"')) |end_q| {
+                        const target = code[start..end_q];
+                        if (std.mem.endsWith(u8, target, ".zig")) {
+                            for (mod_names.items, 0..) |cand, v| {
+                                if (std.mem.eql(u8, cand, target)) {
+                                    adj[u * n + v] = true;
+                                    break;
+                                }
+                            }
+                        }
+                        pos = end_q + 1;
+                        continue;
+                    }
+                }
+                pos = start;
+            }
+        }
+    }
+
+    // 1. Assert 0 self-loops and run Tarjan's Strongly Connected Components (SCC) algorithm:
+    //    assert ZERO SCCs of size > 1 across the entire library!
+    for (0..n) |i| {
+        try std.testing.expect(!adj[i * n + i]);
+    }
+
+    const Tarjan = struct {
+        n: usize,
+        adj: []const bool,
+        index: usize = 0,
+        indices: []?usize,
+        lowlink: []usize,
+        on_stack: []bool,
+        stack: std.ArrayList(usize) = .empty,
+        scc_gt1: usize = 0,
+
+        fn strongConnect(self: *@This(), alloc_inner: std.mem.Allocator, v: usize) !void {
+            self.indices[v] = self.index;
+            self.lowlink[v] = self.index;
+            self.index += 1;
+            try self.stack.append(alloc_inner, v);
+            self.on_stack[v] = true;
+
+            for (0..self.n) |w| {
+                if (!self.adj[v * self.n + w]) continue;
+                if (self.indices[w] == null) {
+                    try self.strongConnect(alloc_inner, w);
+                    self.lowlink[v] = @min(self.lowlink[v], self.lowlink[w]);
+                } else if (self.on_stack[w]) {
+                    self.lowlink[v] = @min(self.lowlink[v], self.indices[w].?);
+                }
+            }
+
+            if (self.lowlink[v] == self.indices[v].?) {
+                var size: usize = 0;
+                while (true) {
+                    const w = self.stack.pop().?;
+                    self.on_stack[w] = false;
+                    size += 1;
+                    if (w == v) break;
+                }
+                if (size > 1) self.scc_gt1 += 1;
+            }
+        }
+    };
+
+    const indices = try alloc.alloc(?usize, n);
+    defer alloc.free(indices);
+    @memset(indices, null);
+    const lowlink = try alloc.alloc(usize, n);
+    defer alloc.free(lowlink);
+    @memset(lowlink, 0);
+    const on_stack = try alloc.alloc(bool, n);
+    defer alloc.free(on_stack);
+    @memset(on_stack, false);
+
+    var tarjan = Tarjan{
+        .n = n,
+        .adj = adj,
+        .indices = indices,
+        .lowlink = lowlink,
+        .on_stack = on_stack,
+    };
+    defer tarjan.stack.deinit(alloc);
+
+    for (0..n) |v| {
+        if (tarjan.indices[v] == null) {
+            try tarjan.strongConnect(alloc, v);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), tarjan.scc_gt1);
+
+    // 2. Kahn's topological sort confirms a 100% strictly lower-triangular dependency ordering.
+    const in_deg = try alloc.alloc(usize, n);
+    defer alloc.free(in_deg);
+    @memset(in_deg, 0);
+    for (0..n) |u| {
+        for (0..n) |v| {
+            if (adj[u * n + v]) in_deg[v] += 1;
+        }
+    }
+    var queue: std.ArrayList(usize) = .empty;
+    defer queue.deinit(alloc);
+    for (0..n) |i| {
+        if (in_deg[i] == 0) try queue.append(alloc, i);
+    }
+    var q_head: usize = 0;
+    while (q_head < queue.items.len) : (q_head += 1) {
+        const u = queue.items[q_head];
+        for (0..n) |v| {
+            if (!adj[u * n + v]) continue;
+            in_deg[v] -= 1;
+            if (in_deg[v] == 0) try queue.append(alloc, v);
+        }
+    }
+    try std.testing.expectEqual(n, queue.items.len);
+
+    // 3. Assert explicit MIT Axiomatic Design decoupling invariants (zero upward imports).
+    const findMod = struct {
+        fn idx(names: []const []u8, target: []const u8) usize {
+            for (names, 0..) |nm, i| {
+                if (std.mem.eql(u8, nm, target)) return i;
+            }
+            unreachable;
+        }
+    }.idx;
+
+    const i_element = findMod(mod_names.items, "element.zig");
+    const i_frame = findMod(mod_names.items, "frame.zig");
+    const i_window = findMod(mod_names.items, "window.zig");
+    const i_app = findMod(mod_names.items, "app.zig");
+    const i_text = findMod(mod_names.items, "text.zig");
+    const i_d3d11 = findMod(mod_names.items, "d3d11_win32.zig");
+
+    try std.testing.expect(!adj[i_element * n + i_window]);
+    try std.testing.expect(!adj[i_frame * n + i_element]);
+    try std.testing.expect(!adj[i_frame * n + i_window]);
+    try std.testing.expect(!adj[i_app * n + i_frame]);
+    try std.testing.expect(!adj[i_app * n + i_element]);
+    try std.testing.expect(!adj[i_app * n + i_window]);
+    try std.testing.expect(!adj[i_text * n + i_window]);
+    try std.testing.expect(!adj[i_text * n + i_frame]);
+    try std.testing.expect(!adj[i_text * n + i_element]);
+    try std.testing.expect(!adj[i_d3d11 * n + i_window]);
+    try std.testing.expect(!adj[i_d3d11 * n + i_frame]);
+    try std.testing.expect(!adj[i_d3d11 * n + i_element]);
+    try std.testing.expect(!adj[i_d3d11 * n + i_app]);
+}
+
+test "fuzz: v0.2.0 pure-metric measureText zero-atlas-side-effect and zero-heap-allocation invariant" {
+    var ca = CountingAllocator.init(std.testing.allocator);
+    const alloc = ca.allocator();
+
+    var ts = try text_mod.TextSystem.init(alloc);
+    defer ts.deinit();
+    ts.loadDefaultSystemFonts(std.testing.io);
+
+    // Fresh TextSystem must start with 0 rasterized glyphs and no pending monochrome upload.
+    try std.testing.expectEqual(@as(usize, 0), ts.atlas.stats().mono_glyph_count);
+    try std.testing.expect(ts.atlas.pendingUpload(.monochrome) == null);
+
+    const fonts = [_]types.FontId{ .sans, .sans_bold, .mono, .mono_bold };
+    const sizes = [_]f32{ 10.0, 11.5, 13.0, 14.0, 18.0, 22.0 };
+    const samples = [_][]const u8{
+        "",
+        "A",
+        "AVATAR To Wa Yo We LT",
+        "pub fn resolveFlexLine(tree: *LayoutTree, parent: NodeId) void {",
+        "zgpui v0.2.0 — Pure-Metric Zero-Atlas-Mutation Measurement",
+        "Café naïve résumé ΔλΩ 0123456789 !@#$%^&*()",
+    };
+
+    // Measure 100 strings on a `*const TextSystem` and prove 0 atlas mutations and 0 heap allocations.
+    ca.resetCounters();
+    const const_ts: *const text_mod.TextSystem = &ts;
+    var buf: [96]u8 = undefined;
+    for (0..100) |i| {
+        const font_id = fonts[i % fonts.len];
+        const font_size = sizes[i % sizes.len];
+        const str = if (i < samples.len)
+            samples[i]
+        else
+            std.fmt.bufPrint(&buf, "Row #{d:0>6} · layout.flex · AVATAR To Wa [{d}]", .{ i + 1, i * 17 }) catch unreachable;
+
+        const sz = const_ts.measureText(str, font_id, font_size);
+        try std.testing.expect(std.math.isFinite(sz.width) and sz.width >= 0.0);
+        try std.testing.expect(std.math.isFinite(sz.height) and sz.height > 0.0);
+        if (str.len > 0) try std.testing.expect(sz.width > 0.0);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), ts.atlas.stats().mono_glyph_count);
+    try std.testing.expect(ts.atlas.pendingUpload(.monochrome) == null);
+    try std.testing.expectEqual(@as(usize, 0), ca.totalAllocOps());
+
+    // After pure-metric check passes, verify width parity with shapeLine within < 1e-3 px.
+    for (samples) |s| {
+        const m = const_ts.measureText(s, .mono, 13.0);
+        const shaped = try ts.shapeLine(s, .mono, 13.0);
+        try std.testing.expectApproxEqAbs(shaped.width, m.width, 1e-3);
+    }
+}
+
+test "fuzz: v0.2.0 multi-window mixed-DPI (1.0x + 2.0x) shared-App dirty fanout and zero cache thrashing" {
+    const alloc = std.testing.allocator;
+
+    var app = try app_mod.App.init(alloc);
+    defer app.deinit();
+    app.loadDefaultSystemFonts(std.testing.io);
+
+    var soft_a = try soft_gpu_mod.SoftGpu.init(alloc, 320, 200);
+    defer soft_a.deinit();
+    var soft_b = try soft_gpu_mod.SoftGpu.init(alloc, 640, 400);
+    defer soft_b.deinit();
+
+    var win_a = try window_mod.Window.init(alloc, &app, .{ .width = 320, .height = 200 }, 1.0, soft_a.gpu());
+    defer win_a.deinit();
+    var win_b = try window_mod.Window.init(alloc, &app, .{ .width = 320, .height = 200 }, 2.0, soft_b.gpu());
+    defer win_b.deinit();
+
+    const SharedDoc = struct { rev: u32 };
+    const doc_id = try app.entities.create(SharedDoc, .{ .rev = 1 });
+
+    const SharedView = struct {
+        doc_id: entity_mod.EntityId(SharedDoc),
+
+        fn build(self: *@This(), win: *window_mod.Window) !element_mod.Div {
+            const rev = if (win.entitiesConst().get(self.doc_id)) |d| d.rev else 0;
+            const title = try win.frameAllocPrint("SharedApp Rev #{d}", .{rev});
+            win.scene().clear_color = types.Rgba.fromHex(0x10141C);
+            return (try win.div())
+                .flexCol()
+                .wFull()
+                .hFull()
+                .p(12)
+                .gap(6)
+                .bg(types.Rgba.fromHex(0x10141C))
+                .child(try win.text(title, .sans_bold, 16.0, types.Rgba.white))
+                .child(try win.text("Mixed-DPI 1.0x and 2.0x Typography", .mono, 14.0, types.Rgba.fromHex(0x61AFEF)));
+        }
+    };
+
+    var view = SharedView{ .doc_id = doc_id };
+
+    // Initial render clears both windows' dirty flags.
+    try win_a.renderFrame(&view, SharedView.build);
+    try win_b.renderFrame(&view, SharedView.build);
+    try std.testing.expect(!win_a.isDirty());
+    try std.testing.expect(!win_b.isDirty());
+
+    // Mutate shared entity -> BOTH windows become dirty simultaneously!
+    app.entities.getMut(doc_id).?.rev = 2;
+    app.entities.notifyEntity(doc_id);
+    try std.testing.expect(win_a.isDirty());
+    try std.testing.expect(win_b.isDirty());
+
+    // Rendering Window A clears A while leaving Window B dirty (independent dirty state!).
+    try win_a.renderFrame(&view, SharedView.build);
+    try std.testing.expect(!win_a.isDirty());
+    try std.testing.expect(win_b.isDirty());
+
+    try win_b.renderFrame(&view, SharedView.build);
+    try std.testing.expect(!win_b.isDirty());
+
+    // Alternating 1.0x and 2.0x frames must experience 0 cache evictions and 0 misses!
+    const stats_before = app.text_system.cacheStats();
+    for (0..20) |_| {
+        win_a.markDirty();
+        try win_a.renderFrame(&view, SharedView.build);
+        win_b.markDirty();
+        try win_b.renderFrame(&view, SharedView.build);
+    }
+    const stats_after = app.text_system.cacheStats();
+    try std.testing.expectEqual(@as(u64, 0), stats_after.evictions -| stats_before.evictions);
+    try std.testing.expectEqual(@as(u64, 0), stats_after.misses -| stats_before.misses);
+    try std.testing.expect(stats_after.hits > stats_before.hits);
+
+    // Verify distinct physical glyph tile sizes in the shared atlas (2.0x tiles physically taller than 1.0x tiles).
+    var max_h_a: u16 = 0;
+    for (win_a.sceneConst().monochrome_sprites.items) |sp| {
+        if (sp.tile.height > max_h_a) max_h_a = sp.tile.height;
+    }
+    var max_h_b: u16 = 0;
+    for (win_b.sceneConst().monochrome_sprites.items) |sp| {
+        if (sp.tile.height > max_h_b) max_h_b = sp.tile.height;
+    }
+    try std.testing.expect(max_h_a > 0);
+    try std.testing.expect(max_h_b > max_h_a);
+
+    // Verify both independent SoftGpu framebuffers actually painted visible non-background text pixels!
+    const bg_px = types.Rgba.fromHex(0x10141C).toU8();
+    var lit_a: usize = 0;
+    for (0..soft_a.height) |y| {
+        for (0..soft_a.width) |x| {
+            if (!std.mem.eql(u8, &soft_a.pixelAt(@intCast(x), @intCast(y)), &bg_px)) lit_a += 1;
+        }
+    }
+    var lit_b: usize = 0;
+    for (0..soft_b.height) |y| {
+        for (0..soft_b.width) |x| {
+            if (!std.mem.eql(u8, &soft_b.pixelAt(@intCast(x), @intCast(y)), &bg_px)) lit_b += 1;
+        }
+    }
+    try std.testing.expect(lit_a > 50);
+    try std.testing.expect(lit_b > lit_a);
+}
+
+test "fuzz: v0.2.0 chrome drag-region hitTestChrome (caption on empty bar, client on controls and behind modal)" {
+    const alloc = std.testing.allocator;
+    var tw = try test_platform.TestWindow.init(alloc, 1280, 800);
+    defer tw.deinit();
+
+    const MockOsWindow = struct {
+        min_calls: usize = 0,
+        max_calls: usize = 0,
+        close_calls: usize = 0,
+        cursor_calls: usize = 0,
+
+        fn onMin(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.min_calls += 1;
+        }
+        fn onMax(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.max_calls += 1;
+        }
+        fn onClose(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.close_calls += 1;
+        }
+        fn onCursor(ptr: *anyopaque, _: types.CursorStyle) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.cursor_calls += 1;
+        }
+
+        const vtable = types.WindowControlVTable{
+            .minimize = onMin,
+            .toggle_maximize = onMax,
+            .close = onClose,
+            .set_cursor = onCursor,
+        };
+
+        fn handle(self: *@This()) types.WindowHandle {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var mock_os = MockOsWindow{};
+    tw.window.setWindowHandle(mock_os.handle());
+
+    const ChromeView = struct {
+        modal_open: bool = false,
+        tab_clicks: usize = 0,
+        action_clicks: usize = 0,
+
+        const ID_TAB: u64 = 9101;
+        const ID_BTN: u64 = 9102;
+        const ID_MIN: u64 = 9103;
+        const ID_MAX: u64 = 9104;
+        const ID_CLOSE: u64 = 9105;
+
+        fn onTab(raw: ?*anyopaque, _: frame_mod.ClickEvent, _: *frame_mod.FrameContext) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.tab_clicks += 1;
+        }
+        fn onAction(raw: ?*anyopaque, _: frame_mod.ClickEvent, _: *frame_mod.FrameContext) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.action_clicks += 1;
+        }
+        fn onWinCtrl(_: ?*anyopaque, ev: frame_mod.ClickEvent, frame: *frame_mod.FrameContext) void {
+            if (ev.element_id == ID_MIN) {
+                frame.window_handle.minimize();
+            } else if (ev.element_id == ID_MAX) {
+                frame.window_handle.toggleMaximize();
+            } else if (ev.element_id == ID_CLOSE) {
+                frame.window_handle.close();
+            }
+        }
+
+        fn build(self: *@This(), win: *window_mod.Window) !element_mod.Div {
+            var left = (try win.div()).flexRow().itemsCenter().gap(10);
+            // Non-interactive brand badge inside drag region -> drags natively!
+            _ = left.child((try win.div()).w(140).h(28).itemsCenter().child(try win.text("zgpui", .sans_bold, 13, types.Rgba.white)));
+            // Interactive clickable tab -> returns .client!
+            _ = left.child((try win.div())
+                .id(ID_TAB)
+                .w(110)
+                .h(28)
+                .bg(types.Rgba.fromHex(0x232A35))
+                .onClick(self, onTab)
+                .child(try win.text("layout.zig", .sans, 12, types.Rgba.white)));
+
+            var right = (try win.div()).flexRow().itemsCenter().gap(6);
+            _ = right.child((try win.div())
+                .id(ID_BTN)
+                .w(80)
+                .h(26)
+                .bg(types.Rgba.fromHex(0x232A35))
+                .onClick(self, onAction));
+            _ = right.child((try win.div()).id(ID_MIN).w(30).h(26).onClick(self, onWinCtrl));
+            _ = right.child((try win.div()).id(ID_MAX).w(30).h(26).onClick(self, onWinCtrl));
+            _ = right.child((try win.div()).id(ID_CLOSE).w(30).h(26).onClick(self, onWinCtrl));
+
+            const top_bar = (try win.div())
+                .flexRow()
+                .wFull()
+                .h(42)
+                .px(12)
+                .itemsCenter()
+                .justifyBetween()
+                .bg(types.Rgba.fromHex(0x1B2028))
+                .windowDragRegion()
+                .child(left)
+                .child(right);
+
+            var root = (try win.div())
+                .flexCol()
+                .wFull()
+                .hFull()
+                .bg(types.Rgba.fromHex(0x14171D))
+                .child(top_bar)
+                .child((try win.div()).grow().wFull());
+
+            if (self.modal_open) {
+                const modal = (try win.div()).w(400).h(200).bg(types.Rgba.fromHex(0x232A35));
+                _ = root.child((try win.overlay())
+                    .zIndex(200)
+                    .backdrop(types.Rgba.fromHexAlpha(0x000000, 0.5))
+                    .centered()
+                    .child(modal));
+            }
+            return root;
+        }
+    };
+
+    var cv = ChromeView{};
+    try tw.renderFrame(&cv, ChromeView.build);
+
+    // 1. Empty middle stretch and brand badge inside `.windowDragRegion()` return `.caption`.
+    try std.testing.expectEqual(types.ChromeHit.caption, tw.hitTestChrome(50, 20));
+    try std.testing.expectEqual(types.ChromeHit.caption, tw.hitTestChrome(640, 20));
+
+    // 2. Clickable tab (`x = 12 + 140 + 10 = 162 .. 272`), button, and window controls return `.client` and click cleanly!
+    try std.testing.expectEqual(types.ChromeHit.client, tw.hitTestChrome(210, 20));
+    try std.testing.expectEqual(types.ChromeHit.client, tw.hitTestChrome(1110, 20));
+    try std.testing.expectEqual(types.ChromeHit.client, tw.hitTestChrome(1250, 20));
+    // Body below the top bar returns `.client`.
+    try std.testing.expectEqual(types.ChromeHit.client, tw.hitTestChrome(640, 300));
+
+    try tw.clickAt(210, 20);
+    try std.testing.expectEqual(@as(usize, 1), cv.tab_clicks);
+
+    // Right group layout: right edge = 1280 - 12 = 1268.
+    // close: [1238, 1268], max: [1202, 1232], min: [1166, 1196], btn: [1080, 1160]
+    try tw.clickAt(1120, 20);
+    try std.testing.expectEqual(@as(usize, 1), cv.action_clicks);
+    try tw.clickAt(1180, 20);
+    try tw.clickAt(1217, 20);
+    try tw.clickAt(1253, 20);
+    try std.testing.expectEqual(@as(usize, 1), mock_os.min_calls);
+    try std.testing.expectEqual(@as(usize, 1), mock_os.max_calls);
+    try std.testing.expectEqual(@as(usize, 1), mock_os.close_calls);
+
+    // 3. When a modal overlay is open, its backdrop MUST block dragging (returns `.client` everywhere on the top bar!).
+    cv.modal_open = true;
+    try tw.renderFrame(&cv, ChromeView.build);
+    try std.testing.expectEqual(types.ChromeHit.client, tw.hitTestChrome(50, 20));
+    try std.testing.expectEqual(types.ChromeHit.client, tw.hitTestChrome(640, 20));
 }

@@ -4,11 +4,15 @@ const scene_mod = @import("scene.zig");
 const gpu_mod = @import("gpu.zig");
 const focus_mod = @import("focus.zig");
 const text_mod = @import("text.zig");
+const app_mod = @import("app.zig");
+const frame_mod = @import("frame.zig");
 const element_mod = @import("element.zig");
 const window_mod = @import("window.zig");
 
 pub const Bounds = types.Bounds;
 pub const BoxShadow = types.BoxShadow;
+pub const ChromeHit = types.ChromeHit;
+pub const CursorStyle = types.CursorStyle;
 pub const FontId = types.FontId;
 pub const InputEvent = types.InputEvent;
 pub const Key = types.Key;
@@ -18,11 +22,14 @@ pub const MouseButton = types.MouseButton;
 pub const Point = types.Point;
 pub const Rgba = types.Rgba;
 pub const Size = types.Size;
+pub const WindowHandle = types.WindowHandle;
 
 pub const NullGpu = gpu_mod.NullGpu;
 pub const SceneStats = scene_mod.SceneStats;
 pub const FrameStats = gpu_mod.FrameStats;
 pub const TextSystem = text_mod.TextSystem;
+pub const App = app_mod.App;
+pub const FrameContext = frame_mod.FrameContext;
 pub const Window = window_mod.Window;
 
 /// Instrumentation allocator wrapping any backing allocator to verify 0 steady-state allocations.
@@ -114,12 +121,13 @@ pub const CountingAllocator = struct {
     }
 };
 
-/// Deterministic headless test harness wrapping `Window` + `NullGpu` + `TextSystem`.
-/// Boxes `NullGpu` and `TextSystem` so `TestWindow` can be safely moved by value.
+/// Deterministic headless test harness wrapping `App` + `NullGpu` + `Window`.
+/// Boxes `App` and `NullGpu` so `TestWindow` can be safely moved by value without dangling pointers.
 pub const TestWindow = struct {
     allocator: std.mem.Allocator,
+    app: *App,
+    owns_app: bool = true,
     null_gpu: *NullGpu,
-    text_system: *TextSystem,
     window: Window,
 
     pub fn init(allocator: std.mem.Allocator, width: u32, height: u32) !TestWindow {
@@ -127,36 +135,72 @@ pub const TestWindow = struct {
     }
 
     pub fn initWithScale(allocator: std.mem.Allocator, width: u32, height: u32, scale_factor: f32) !TestWindow {
+        const owned_app = try allocator.create(App);
+        errdefer allocator.destroy(owned_app);
+        owned_app.* = try App.init(allocator);
+        errdefer owned_app.deinit();
+
         const ng = try allocator.create(NullGpu);
         errdefer allocator.destroy(ng);
         ng.* = NullGpu.init(width, height);
 
-        const ts = try allocator.create(TextSystem);
-        errdefer allocator.destroy(ts);
-        ts.* = try TextSystem.init(allocator);
-        errdefer ts.deinit();
-
         const win = try Window.init(
             allocator,
+            owned_app,
             .{ .width = @floatFromInt(width), .height = @floatFromInt(height) },
             scale_factor,
             ng.gpu(),
-            ts,
         );
 
         return .{
             .allocator = allocator,
+            .app = owned_app,
+            .owns_app = true,
             .null_gpu = ng,
-            .text_system = ts,
+            .window = win,
+        };
+    }
+
+    /// Create a headless `TestWindow` attached to an externally owned shared `App` (for multi-window tests).
+    pub fn initWithSharedApp(
+        allocator: std.mem.Allocator,
+        shared_app: *App,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    ) !TestWindow {
+        const ng = try allocator.create(NullGpu);
+        errdefer allocator.destroy(ng);
+        ng.* = NullGpu.init(width, height);
+
+        const win = try Window.init(
+            allocator,
+            shared_app,
+            .{ .width = @floatFromInt(width), .height = @floatFromInt(height) },
+            scale_factor,
+            ng.gpu(),
+        );
+
+        return .{
+            .allocator = allocator,
+            .app = shared_app,
+            .owns_app = false,
+            .null_gpu = ng,
             .window = win,
         };
     }
 
     pub fn deinit(self: *TestWindow) void {
         self.window.deinit();
-        self.text_system.deinit();
-        self.allocator.destroy(self.text_system);
+        if (self.owns_app) {
+            self.app.deinit();
+            self.allocator.destroy(self.app);
+        }
         self.allocator.destroy(self.null_gpu);
+    }
+
+    pub fn textSystem(self: *TestWindow) *TextSystem {
+        return &self.app.text_system;
     }
 
     pub fn renderFrame(self: *TestWindow, ctx: anytype, comptime build_fn: anytype) !void {
@@ -218,8 +262,12 @@ pub const TestWindow = struct {
         });
     }
 
+    pub fn hitTestChrome(self: *const TestWindow, x: f32, y: f32) ChromeHit {
+        return self.window.hitTestChrome(.{ .x = x, .y = y });
+    }
+
     pub fn sceneStats(self: *const TestWindow) SceneStats {
-        return self.window.scene.stats();
+        return self.window.frame.scene.stats();
     }
 
     pub fn gpuStats(self: *const TestWindow) FrameStats {
@@ -227,7 +275,7 @@ pub const TestWindow = struct {
     }
 
     pub fn dumpGolden(self: *const TestWindow, allocator: std.mem.Allocator) ![]u8 {
-        return self.window.scene.dumpGolden(allocator);
+        return self.window.frame.scene.dumpGolden(allocator);
     }
 };
 
@@ -244,7 +292,7 @@ test "zero steady-state frame allocations on frame N >= 2" {
 
     const State = struct {
         clicks: u32 = 0,
-        fn onClick(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+        fn onClick(raw_ctx: ?*anyopaque, _: frame_mod.ClickEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
             self.clicks += 1;
         }
@@ -337,18 +385,19 @@ test "100,000-row VirtualList paints < 40 rows and routes click to row #54,321" 
         click_count: u32 = 0,
         render_item_calls: usize = 0,
 
-        fn onRowClick(raw_ctx: ?*anyopaque, ev: window_mod.ClickEvent, _: *Window) void {
+        fn onRowClick(raw_ctx: ?*anyopaque, ev: frame_mod.ClickEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
             self.clicked_row = ev.element_id;
             self.click_count += 1;
         }
 
-        fn renderRow(raw_ctx: ?*anyopaque, row_index: usize, win: *Window) !*element_mod.Element {
+        fn renderRow(raw_ctx: ?*anyopaque, row_index: usize, frame: *FrameContext) !*element_mod.Element {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
             self.render_item_calls += 1;
-            const label = try win.frameAllocPrint("Row #{d}", .{row_index});
+            const u = element_mod.ui(frame);
+            const label = try u.frameAllocPrint("Row #{d}", .{row_index});
             const row_bg = if (row_index % 2 == 0) Rgba.fromHex(0x1B2028) else Rgba.fromHex(0x202630);
-            const row = (try win.div())
+            const row = (try u.div())
                 .id(row_index)
                 .flexRow()
                 .wFull()
@@ -357,7 +406,7 @@ test "100,000-row VirtualList paints < 40 rows and routes click to row #54,321" 
                 .itemsCenter()
                 .bg(row_bg)
                 .onClick(self, onRowClick)
-                .child(try win.text(label, .mono, 12, Rgba.white));
+                .child(try u.text(label, .mono, 12, Rgba.white));
             return row.intoElement();
         }
 
@@ -380,8 +429,8 @@ test "100,000-row VirtualList paints < 40 rows and routes click to row #54,321" 
     // Frame 1 at scroll_y = 0.
     try app.renderFrame(&list_app, ListApp.build);
     try std.testing.expect(list_app.render_item_calls > 0 and list_app.render_item_calls < 40);
-    try std.testing.expectEqual(@as(usize, 100_000), app.window.last_virtual_list_stats.total_items);
-    try std.testing.expect(app.window.last_virtual_list_stats.rendered_items < 40);
+    try std.testing.expectEqual(@as(usize, 100_000), app.window.lastVirtualListStats().total_items);
+    try std.testing.expect(app.window.lastVirtualListStats().rendered_items < 40);
 
     // Jump scroll so row #54,321 sits 120px below the top of the VirtualList (at screen y = 60 + 120 = 180..204).
     const target_row: usize = 54_321;
@@ -391,8 +440,8 @@ test "100,000-row VirtualList paints < 40 rows and routes click to row #54,321" 
     list_app.render_item_calls = 0;
     try app.renderFrame(&list_app, ListApp.build);
     try std.testing.expect(list_app.render_item_calls > 0 and list_app.render_item_calls < 40);
-    try std.testing.expect(app.window.last_virtual_list_stats.first_visible <= target_row);
-    try std.testing.expect(app.window.last_virtual_list_stats.end_visible > target_row);
+    try std.testing.expect(app.window.lastVirtualListStats().first_visible <= target_row);
+    try std.testing.expect(app.window.lastVirtualListStats().end_visible > target_row);
 
     // Click inside the top header (outside clipped VirtualList bounds) -> must NOT hit any row!
     try app.clickAt(200, 30);
@@ -446,23 +495,23 @@ test "overlay blocks underlying clicks, hover transitions fire, and contextual k
             return true;
         }
 
-        fn onUnderClick(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+        fn onUnderClick(raw_ctx: ?*anyopaque, _: frame_mod.ClickEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
             self.under_clicks += 1;
         }
 
-        fn onModalClick(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+        fn onModalClick(raw_ctx: ?*anyopaque, _: frame_mod.ClickEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
             self.modal_clicks += 1;
         }
 
-        fn onBackdropClick(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+        fn onBackdropClick(raw_ctx: ?*anyopaque, _: frame_mod.ClickEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
             self.backdrop_clicks += 1;
             self.show_modal = false;
         }
 
-        fn onHover(raw_ctx: ?*anyopaque, ev: window_mod.HoverEvent, _: *Window) void {
+        fn onHover(raw_ctx: ?*anyopaque, ev: frame_mod.HoverEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
             if (ev.hovered) self.hover_enters += 1 else self.hover_leaves += 1;
         }
@@ -553,12 +602,12 @@ test "HIGH #1: 20 nested AnchoredOverlays lay out, hit-test, and paint with 0 UA
         inner_clicks: u32 = 0,
         depth: usize = 20,
 
-        fn onOuterClick(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+        fn onOuterClick(raw: ?*anyopaque, _: frame_mod.ClickEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.outer_clicks += 1;
         }
 
-        fn onInnerClick(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+        fn onInnerClick(raw: ?*anyopaque, _: frame_mod.ClickEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.inner_clicks += 1;
         }
@@ -593,8 +642,9 @@ test "HIGH #1: 20 nested AnchoredOverlays lay out, hit-test, and paint with 0 UA
     try app.renderFrame(&st, NestedApp.build);
 
     // Every nested overlay beyond initial capacity (8) must be queued, laid out, and painted.
-    try std.testing.expectEqual(@as(usize, 20), app.window.deferred_overlays.items.len);
-    for (app.window.deferred_overlays.items) |ov_el| {
+    try std.testing.expectEqual(@as(usize, 20), app.window.frame.deferred_overlays.items.len);
+    for (app.window.frame.deferred_overlays.items) |ov| {
+        const ov_el: *element_mod.Element = @ptrCast(@alignCast(ov.ptr));
         const rb = ov_el.kind.overlay.resolved_content_bounds;
         try std.testing.expectApproxEqAbs(@as(f32, 240.0), rb.size.width, 0.01);
         try std.testing.expectApproxEqAbs(@as(f32, 120.0), rb.size.height, 0.01);
@@ -625,13 +675,13 @@ test "HIGH #2: frame-arena hitbox click & hover-leave ctx survive endFrame acros
         leaves: u32 = 0,
         seen_magic: u32 = 0,
 
-        fn onClick(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+        fn onClick(raw: ?*anyopaque, _: frame_mod.ClickEvent, _: *FrameContext) void {
             const c: *ArenaCtx = @ptrCast(@alignCast(raw.?));
             c.out_seen_magic.* = c.magic;
             c.out_clicks.* += 1;
         }
 
-        fn onHover(raw: ?*anyopaque, ev: window_mod.HoverEvent, _: *Window) void {
+        fn onHover(raw: ?*anyopaque, ev: frame_mod.HoverEvent, _: *FrameContext) void {
             const c: *ArenaCtx = @ptrCast(@alignCast(raw.?));
             c.out_seen_magic.* = c.magic;
             if (ev.hovered) c.out_enters.* += 1 else c.out_leaves.* += 1;
@@ -696,17 +746,17 @@ test "HIGH #3: stable click & hover identity prevent HitboxId misfire and misrou
         x_enters: u32 = 0,
         x_leaves: u32 = 0,
 
-        fn onClickCounter(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+        fn onClickCounter(raw: ?*anyopaque, _: frame_mod.ClickEvent, _: *FrameContext) void {
             const p: *u32 = @ptrCast(@alignCast(raw.?));
             p.* += 1;
         }
 
-        fn onHoverA(raw: ?*anyopaque, ev: window_mod.HoverEvent, _: *Window) void {
+        fn onHoverA(raw: ?*anyopaque, ev: frame_mod.HoverEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             if (ev.hovered) self.a_enters += 1 else self.a_leaves += 1;
         }
 
-        fn onHoverX(raw: ?*anyopaque, ev: window_mod.HoverEvent, _: *Window) void {
+        fn onHoverX(raw: ?*anyopaque, ev: frame_mod.HoverEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             if (ev.hovered) self.x_enters += 1 else self.x_leaves += 1;
         }
@@ -780,7 +830,7 @@ test "HIGH #3: stable click & hover identity prevent HitboxId misfire and misrou
         a_clicks: u32 = 0,
         b_clicks: u32 = 0,
 
-        fn onClick(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+        fn onClick(raw: ?*anyopaque, _: frame_mod.ClickEvent, _: *FrameContext) void {
             const p: *u32 = @ptrCast(@alignCast(raw.?));
             p.* += 1;
         }
@@ -821,11 +871,11 @@ test "HIGH #3: stable click & hover identity prevent HitboxId misfire and misrou
         x_enters: u32 = 0,
         x_leaves: u32 = 0,
 
-        fn onA(raw: ?*anyopaque, ev: window_mod.HoverEvent, _: *Window) void {
+        fn onA(raw: ?*anyopaque, ev: frame_mod.HoverEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             if (ev.hovered) self.a_enters += 1 else self.a_leaves += 1;
         }
-        fn onX(raw: ?*anyopaque, ev: window_mod.HoverEvent, _: *Window) void {
+        fn onX(raw: ?*anyopaque, ev: frame_mod.HoverEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             if (ev.hovered) self.x_enters += 1 else self.x_leaves += 1;
         }
@@ -867,15 +917,15 @@ test "HIGH #4: stacked modal z-bands (100 vs 101), zIndex(maxInt(i32)), and hove
         use_max_z: bool = false,
         under_btn_hb: types.HitboxId = .none,
 
-        fn onLower(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+        fn onLower(raw: ?*anyopaque, _: frame_mod.ClickEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.lower_card_clicks += 1;
         }
-        fn onTopBackdrop(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+        fn onTopBackdrop(raw: ?*anyopaque, _: frame_mod.ClickEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.top_backdrop_clicks += 1;
         }
-        fn onMaxZ(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+        fn onMaxZ(raw: ?*anyopaque, _: frame_mod.ClickEvent, _: *FrameContext) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.max_z_clicks += 1;
         }
@@ -932,7 +982,7 @@ test "HIGH #4: stacked modal z-bands (100 vs 101), zIndex(maxInt(i32)), and hove
     // hover MUST NOT bleed through the opaque modal backdrop!
     try app.moveTo(50, 50);
     try app.renderFrame(&st, StackApp.build);
-    for (app.window.scene.quads.items) |q| {
+    for (app.window.sceneConst().quads.items) |q| {
         // Underlying button quad is at (0,0,200,100); its background must remain 0x112233, not hover red 0xFF0000!
         if (q.bounds.size.width == 200 and q.bounds.size.height == 100) {
             try std.testing.expect(q.background.r < 0.2);
@@ -1091,7 +1141,7 @@ test "MED: keymap decline bubbles to parent/global, modal/rendered Tab trap, cur
             return false;
         }
 
-        fn dummyClick(_: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {}
+        fn dummyClick(_: ?*anyopaque, _: frame_mod.ClickEvent, _: *FrameContext) void {}
 
         fn build(self: *@This(), win: *Window) !element_mod.Div {
             var root = (try win.div())
@@ -1213,8 +1263,8 @@ test "MED: keymap decline bubbles to parent/global, modal/rendered Tab trap, cur
 
     // 5. L3: VirtualList with overscan(0) and unaligned scroll_y=12 over 48px viewport renders 3 rows [0,3).
     const VlApp = struct {
-        fn renderRow(_: ?*anyopaque, _: usize, win: *Window) !*element_mod.Element {
-            return (try win.div()).wFull().h(24).intoElement();
+        fn renderRow(_: ?*anyopaque, _: usize, frame: *FrameContext) !*element_mod.Element {
+            return (try element_mod.div(frame.frameAllocator())).wFull().h(24).intoElement();
         }
         fn build(_: *@This(), win: *Window) !element_mod.Div {
             return (try win.div())
@@ -1225,9 +1275,9 @@ test "MED: keymap decline bubbles to parent/global, modal/rendered Tab trap, cur
     };
     var vla = VlApp{};
     try app.renderFrame(&vla, VlApp.build);
-    try std.testing.expectEqual(@as(usize, 0), app.window.last_virtual_list_stats.first_visible);
-    try std.testing.expectEqual(@as(usize, 3), app.window.last_virtual_list_stats.end_visible);
-    try std.testing.expectEqual(@as(usize, 3), app.window.last_virtual_list_stats.rendered_items);
+    try std.testing.expectEqual(@as(usize, 0), app.window.lastVirtualListStats().first_visible);
+    try std.testing.expectEqual(@as(usize, 3), app.window.lastVirtualListStats().end_visible);
+    try std.testing.expectEqual(@as(usize, 3), app.window.lastVirtualListStats().rendered_items);
 
     // 6. L8: Duplicate Div.child(x).child(x) never loops forever.
     const DupApp = struct {
@@ -1242,8 +1292,8 @@ test "MED: keymap decline bubbles to parent/global, modal/rendered Tab trap, cur
     // 7. M7 (scroll hover refresh) + L6 (destroyed focus handle bubbles click to live focusable ancestor).
     const ScrollHoverApp = struct {
         const SID: u64 = 4242;
-        fn renderRow(_: ?*anyopaque, row_index: usize, win: *Window) !*element_mod.Element {
-            return (try win.div()).id(100 + row_index).wFull().h(24).hoverBg(Rgba.fromHex(0x334455)).intoElement();
+        fn renderRow(_: ?*anyopaque, row_index: usize, frame: *FrameContext) !*element_mod.Element {
+            return (try element_mod.div(frame.frameAllocator())).id(100 + row_index).wFull().h(24).hoverBg(Rgba.fromHex(0x334455)).intoElement();
         }
         fn build(_: *@This(), win: *Window) !element_mod.Div {
             return (try win.div())
@@ -1282,4 +1332,213 @@ test "MED: keymap decline bubbles to parent/global, modal/rendered Tab trap, cur
     app.window.focus.destroyHandle(dead_child_f);
     try app.clickAt(50, 50);
     try std.testing.expectEqual(parent_f, app.window.focus.focusedId());
+}
+
+// ============================================================================
+// v0.2.0 Decoupling Tests (Multi-Window Mixed-DPI Shared App + Chrome Drag Regions)
+// ============================================================================
+
+test "v0.2.0: multi-window mixed-DPI (1.0x + 2.0x) shared App with zero cache thrashing" {
+    var shared_app = try App.init(std.testing.allocator);
+    defer shared_app.deinit();
+
+    var win_1x = try TestWindow.initWithSharedApp(std.testing.allocator, &shared_app, 640, 480, 1.0);
+    defer win_1x.deinit();
+    var win_2x = try TestWindow.initWithSharedApp(std.testing.allocator, &shared_app, 640, 480, 2.0);
+    defer win_2x.deinit();
+
+    const Counter = struct { label: []const u8 };
+    const ent = try shared_app.entities.create(Counter, .{ .label = "Hello Multi-DPI" });
+
+    const View = struct {
+        ent_id: @TypeOf(ent),
+        fn build(self: *@This(), win: *Window) !element_mod.Div {
+            const txt = win.entitiesConst().get(self.ent_id).?.label;
+            return (try win.div())
+                .flexCol()
+                .wFull()
+                .hFull()
+                .p(16)
+                .bg(Rgba.fromHex(0x14171D))
+                .child(try win.text(txt, .mono, 14.0, Rgba.white));
+        }
+    };
+
+    var view = View{ .ent_id = ent };
+
+    // Warm frame on 1.0x window and 2.0x window.
+    try win_1x.renderFrame(&view, View.build);
+    try win_2x.renderFrame(&view, View.build);
+    try std.testing.expect(!win_1x.window.isDirty());
+    try std.testing.expect(!win_2x.window.isDirty());
+
+    // Verify 2.0x sprites sample physically larger rasterized atlas tiles than 1.0x sprites!
+    try std.testing.expect(win_1x.window.sceneConst().monochrome_sprites.items.len > 0);
+    try std.testing.expect(win_2x.window.sceneConst().monochrome_sprites.items.len > 0);
+    const tile_1x = win_1x.window.sceneConst().monochrome_sprites.items[0].tile;
+    const tile_2x = win_2x.window.sceneConst().monochrome_sprites.items[0].tile;
+    try std.testing.expect(tile_2x.height > tile_1x.height);
+
+    // Mutate shared entity -> BOTH windows become dirty independently!
+    shared_app.entities.notifyEntity(ent);
+    try std.testing.expect(win_1x.window.isDirty());
+    try std.testing.expect(win_2x.window.isDirty());
+
+    // Rendering 1.0x clears ONLY 1.0x; 2.0x stays dirty until it renders too!
+    try std.testing.expect(try win_1x.renderFrameIfDirty(&view, View.build));
+    try std.testing.expect(!win_1x.window.isDirty());
+    try std.testing.expect(win_2x.window.isDirty());
+    try std.testing.expect(try win_2x.renderFrameIfDirty(&view, View.build));
+    try std.testing.expect(!win_2x.window.isDirty());
+
+    // Alternating frames across 1.0x and 2.0x must achieve 100% shaped-line cache hits (0 misses / 0 thrashing)!
+    const cs_before = shared_app.text_system.cacheStats();
+    const glyphs_before = shared_app.text_system.atlas.stats().mono_glyph_count;
+    for (0..10) |_| {
+        win_1x.window.markDirty();
+        try win_1x.renderFrame(&view, View.build);
+        win_2x.window.markDirty();
+        try win_2x.renderFrame(&view, View.build);
+    }
+    const cs_after = shared_app.text_system.cacheStats();
+    try std.testing.expectEqual(@as(u64, 0), cs_after.evictions);
+    try std.testing.expectEqual(cs_before.misses, cs_after.misses);
+    try std.testing.expect(cs_after.hits >= cs_before.hits + 20);
+    try std.testing.expectEqual(glyphs_before, shared_app.text_system.atlas.stats().mono_glyph_count);
+    // Both independent GPU backends received the shared atlas updates cleanly!
+    try std.testing.expect(win_1x.gpuStats().atlas_uploads > 0);
+    try std.testing.expect(win_2x.gpuStats().atlas_uploads > 0);
+}
+
+test "v0.2.0: chrome drag-region hitTestChrome returns .caption on empty bar, .client on buttons and behind modal" {
+    var app = try TestWindow.init(std.testing.allocator, 800, 600);
+    defer app.deinit();
+
+    const MockOs = struct {
+        min_calls: u32 = 0,
+        max_calls: u32 = 0,
+        close_calls: u32 = 0,
+        last_cursor: CursorStyle = .arrow,
+
+        fn minFn(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.min_calls += 1;
+        }
+        fn maxFn(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.max_calls += 1;
+        }
+        fn closeFn(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.close_calls += 1;
+        }
+        fn cursorFn(ptr: *anyopaque, style: CursorStyle) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.last_cursor = style;
+        }
+        fn handle(self: *@This()) WindowHandle {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .minimize = minFn,
+                    .toggle_maximize = maxFn,
+                    .close = closeFn,
+                    .set_cursor = cursorFn,
+                },
+            };
+        }
+    };
+
+    var os = MockOs{};
+    app.window.setWindowHandle(os.handle());
+
+    const ChromeApp = struct {
+        tab_clicks: u32 = 0,
+        show_modal: bool = false,
+
+        fn onTabClick(raw: ?*anyopaque, _: frame_mod.ClickEvent, _: *FrameContext) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.tab_clicks += 1;
+        }
+        fn onMinClick(_: ?*anyopaque, _: frame_mod.ClickEvent, frame: *FrameContext) void {
+            frame.window_handle.minimize();
+        }
+        fn onMaxClick(_: ?*anyopaque, _: frame_mod.ClickEvent, frame: *FrameContext) void {
+            frame.window_handle.toggleMaximize();
+        }
+        fn onCloseClick(_: ?*anyopaque, _: frame_mod.ClickEvent, frame: *FrameContext) void {
+            frame.window_handle.close();
+        }
+
+        fn build(self: *@This(), win: *Window) !element_mod.Div {
+            const top_bar = (try win.div())
+                .flexRow()
+                .wFull()
+                .h(42)
+                .itemsCenter()
+                .justifyBetween()
+                .px(10)
+                .bg(Rgba.fromHex(0x1B2028))
+                .windowDragRegion()
+                .child((try win.div())
+                .flexRow()
+                .itemsCenter()
+                .gap(8)
+                .child((try win.div()).w(100).h(28).child(try win.text("Brand", .sans_bold, 13, Rgba.white)))
+                .child((try win.div()).id(101).w(90).h(28).onClick(self, onTabClick)))
+                .child((try win.div())
+                .flexRow()
+                .itemsCenter()
+                .gap(4)
+                .child((try win.div()).id(201).w(30).h(26).onClick(self, onMinClick))
+                .child((try win.div()).id(202).w(30).h(26).onClick(self, onMaxClick))
+                .child((try win.div()).id(203).w(30).h(26).onClick(self, onCloseClick)));
+
+            var root = (try win.div())
+                .flexCol()
+                .wFull()
+                .hFull()
+                .child(top_bar)
+                .child((try win.div()).grow().bg(Rgba.fromHex(0x14171D)));
+
+            if (self.show_modal) {
+                const modal = (try win.div()).w(300).h(180).bg(Rgba.fromHex(0x232A35));
+                root = root.child((try win.overlay()).zIndex(200).centered().child(modal));
+            }
+            return root;
+        }
+    };
+
+    var st = ChromeApp{};
+    try app.renderFrame(&st, ChromeApp.build);
+
+    // Brand badge (non-interactive inside drag bar) and empty middle stretch -> .caption!
+    try std.testing.expectEqual(ChromeHit.caption, app.hitTestChrome(50, 20));
+    try std.testing.expectEqual(ChromeHit.caption, app.hitTestChrome(400, 20));
+
+    // Interactive tab button (x ~ 118..208) -> .client!
+    try std.testing.expectEqual(ChromeHit.client, app.hitTestChrome(150, 20));
+    try app.clickAt(150, 20);
+    try std.testing.expectEqual(@as(u32, 1), st.tab_clicks);
+
+    // Window controls (right edge: close ~760..790, max ~726..756, min ~692..722) -> .client + drive WindowHandle!
+    try std.testing.expectEqual(ChromeHit.client, app.hitTestChrome(705, 20));
+    try std.testing.expectEqual(ChromeHit.client, app.hitTestChrome(740, 20));
+    try std.testing.expectEqual(ChromeHit.client, app.hitTestChrome(775, 20));
+    try app.clickAt(705, 20);
+    try app.clickAt(740, 20);
+    try app.clickAt(775, 20);
+    try std.testing.expectEqual(@as(u32, 1), os.min_calls);
+    try std.testing.expectEqual(@as(u32, 1), os.max_calls);
+    try std.testing.expectEqual(@as(u32, 1), os.close_calls);
+    try std.testing.expectEqual(CursorStyle.pointer, os.last_cursor);
+
+    // Body below top bar -> .client!
+    try std.testing.expectEqual(ChromeHit.client, app.hitTestChrome(400, 200));
+
+    // Behind an open modal overlay backdrop -> empty top bar MUST return .client (never drag through modal)!
+    st.show_modal = true;
+    try app.renderFrame(&st, ChromeApp.build);
+    try std.testing.expectEqual(ChromeHit.client, app.hitTestChrome(400, 20));
+    try std.testing.expectEqual(ChromeHit.client, app.hitTestChrome(50, 20));
 }

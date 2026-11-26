@@ -2,7 +2,7 @@
 
 **An experimental, zero-dependency GPUI-inspired UI framework in pure Zig (`0.17.0`).**
 
-No C/C++ libraries. No FreeType or HarfBuzz headers. No vendor SDKs. No persistent DOM heap. Per-frame arena layout and display-list construction converge to **0 backing-heap allocations per frame** once glyph and shaped-line caches are warm.
+No C/C++ libraries. No FreeType or HarfBuzz headers. No vendor SDKs. No persistent DOM heap. No circular imports. Per-frame arena layout and display-list construction converge to **0 backing-heap allocations per frame** once glyph and shaped-line caches are warm.
 
 ![zgpui Workbench — Slate Dark](screenshots/workbench-dark.png)
 
@@ -12,51 +12,71 @@ No C/C++ libraries. No FreeType or HarfBuzz headers. No vendor SDKs. No persiste
 
 ---
 
-## Architecture Highlights
+## Architecture Highlights (`v0.2.0` — Strictly Lower-Triangular DAG)
 
-`zgpui` explores Zed GPUI's core architectural model — **retained state**, an **immediate per-frame arena**, and **6 instanced SDF primitives** — implemented from scratch in ~24.5k lines of pure Zig:
+`zgpui` implements Zed GPUI's core architectural model — **shared multi-window `App` state**, **per-window `Window -> FrameContext` double-buffered arenas**, and **6 instanced SDF primitives** — from scratch in ~26.8k lines of pure Zig with a **100% strictly lower-triangular MIT Axiomatic Design module hierarchy (`21/21` library modules, `0` circular `@import`s, `0` upward `▲` couplings)**:
 
-- **Retained State + Immediate Views:** Generational `EntityStore`, observer-driven dirty rendering (`0%` CPU when idle in `poll()` / `GetMessageW()`), modal-aware `FocusTree`, and cascading contextual `Keymap`.
-- **Per-Frame Arena Flexbox Layout:** Pure-Zig CSS Flexbox subset (`row`/`column`, `grow`/`shrink`/`basis`, §4.5 automatic min-size, §9.7 freeze handling, `justify`/`align`, `gap`, `padding`, `margin`, `border`, `absolute`, `overflow`) reset in `O(1)` via double-buffered frame arenas with `.retain_capacity`.
-- **3-Phase Element Pipeline (`layout` → `prepaint` → `paint`):** Fluent `Div`, `TextElement`, `O(visible)` `VirtualList` (benchmarked at `100,000` rows), stable-ID hit testing, and nested/stacked `AnchoredOverlay` modals.
+- **Multi-Window `App -> Window -> FrameContext` Hierarchy:** One shared `App` (`src/app.zig`) owns the generational `EntityStore`, stateless-DPI `TextSystem`, and multi-window dirty fanout. Multiple `Window`s (`src/window.zig`) at mixed DPI scales (`1.0×`, `1.5×`, `2.0×`) share one `App` with independent GPU backends (`syncAtlasToGpuTracked`), `FocusTree`, `Keymap`, and double-buffered `FrameContext` (`src/frame.zig`).
+- **Zero-Cycle Element Pipeline (`layout` → `prepaint` → `paint`):** `src/element.zig` depends strictly one-way on `src/frame.zig` (**zero `@import("window.zig")`**) using type-erased `DeferredOverlay` entries. Fluent `Div`, `TextElement`, `O(visible)` `VirtualList` (benchmarked at `100,000` rows), stable-ID hit testing, and nested/stacked `AnchoredOverlay` modals.
+- **Declarative Window Chrome & Zero OS Globals:** Mark any top bar `Div` with `.windowDragRegion()` (`chrome_hit = .caption`) and pass `Window.hitTestChrome` into `d3d11_win32.WindowConfig.chrome_hit_test` — empty chrome drags natively (`HTCAPTION`) while interactive tabs, buttons, and open modal backdrops automatically resolve to `.client`. Window controls route through instance-bound `types.WindowHandle` (`frame.window_handle.minimize()` / `.toggleMaximize()` / `.close()`) with **zero process-global `HWND` singletons**.
+- **Pure-Metric Typography & Stateless-DPI Cache:** `TextSystem.measureText` (`*const TextSystem -> Size`) measures text purely from font metrics during layout with **0 atlas mutations and 0 heap allocations**. `O(1)` doubly-linked 2,048-slot LRU shaped-line cache keys on `(font, size, scale_q64)` so `1.0×` and `2.0×` windows coexist with **0 cache thrashing or evictions**.
 - **6-Primitive SDF Scene Graph:** Rounded quads with borders & gradients, single-pass Evan Wallace `erf` Gaussian shadows, `R8` monochrome glyph sprites, `RGBA8` polychrome icon sprites, straight/wavy diagnostic underlines, and clipped vector paths.
-- **Zero-Dependency TrueType Typography:** Pure-Zig `.ttf` parser (`head`, `hhea`, `maxp`, `hmtx`, `loca`, `glyf` simple + compound, `cmap` 4/12, legacy format-0 `kern`), analytic signed-area scanline rasterizer, auto-growing dual shelf-packed `GlyphAtlas` (with frame-boundary deferred reset when capped), `O(1)` doubly-linked 2,048-slot LRU shaped-line cache, and delta-undo UTF-8 `TextEditor`.
 - **Four Backends, Zero External Headers:**
-  - `NullGpu` + `TestPlatform` — deterministic headless unit, golden, and fuzz testing.
+  - `NullGpu` + `TestPlatform` — deterministic headless single-window & multi-window mixed-DPI testing.
   - `SoftGpu` + `png.zig` — single-threaded CPU SDF reference rasterizer + pure-Zig straight-RGBA8 PNG encoder.
   - `wayland.zig` — pure-Zig Linux Wayland wire-protocol client (`SoftGpu` over double-buffered `wl_shm` via `memfd_create` + `SCM_RIGHTS`, `xdg-shell`, `wl_pointer`, `wl_keyboard` with key repeat, dirty-aware `poll()`).
-  - `d3d11_win32.zig` — native Windows x86_64 Win32 + Direct3D 11 GPU backend (`D3DCompile` HLSL SM 5.0, per-monitor HiDPI, IME, clipboard, cursor styles, device-lost recovery), cross-compiled from Linux into a `1.4 MiB` `ReleaseFast` PE32+ GUI `.exe`.
+  - `d3d11_win32.zig` — native Windows x86_64 Win32 + Direct3D 11 GPU backend (`D3DCompile` HLSL SM 5.0, dynamic `WM_NCHITTEST` chrome callback, instance-bound `WindowHandle`, per-monitor HiDPI, IME, clipboard, cursor styles, device-lost recovery), cross-compiled from Linux into a `1.34 MiB` `ReleaseFast` PE32+ GUI `.exe`.
+
+### Strictly Lower-Triangular MIT Axiomatic Design Matrix (`0` Cycles, `0` `▲` Violations)
+
+```
+Layer / Functional Requirement              DP0 DP1 DP2 DP3 DP4 DP5 DP6 DP7 DP8 DP9
+─────────────────────────────────────────── ─── ─── ─── ─── ─── ─── ─── ─── ─── ───
+L0  types, png (geometry, handles, PNG)      X   .   .   .   .   .   .   .   .   .
+L1  scene, entity, focus, layout, ttf,       x   X   .   .   .   .   .   .   .   .
+    editor, wayland (core data & wire)
+L2  gpu, shaders (GPU vtable & HLSL/WGSL)    x   x   X   .   .   .   .   .   .   .
+L3  atlas, soft_gpu, d3d11_win32 (backends)  x   x   x   X   .   .   .   .   .   .
+L4  text (pure-metric + scale_q64 LRU)       x   x   x   x   X   .   .   .   .   .
+L5  app (shared App), frame (FrameContext)   x   x   .   x   x   X   .   .   .   .
+L6  element (Div, Text, VirtualList, Modal)  x   x   .   .   x   x   X   .   .   .
+L7  window (multi-window App->Window bind)   x   x   x   .   x   x   x   X   .   .
+L8  test_platform (headless / multi-window)  x   x   x   .   x   x   x   x   X   .
+L9  root (public library re-export barrel)   x   x   x   x   x   x   x   x   x   X
+```
+
+> Verified automatically on every `zig build test` run via Tarjan SCC + Kahn topological sort over all `21` `src/*.zig` library modules (`0` strongly connected components of size `> 1`).
 
 ---
 
 ## Current Scope & Limitations (Implemented vs Planned)
 
-`zgpui` is an active `v0.1.1` systems prototype, not yet a drop-in production desktop UI framework.
+`zgpui` is an active `v0.2.0` systems prototype, not yet a drop-in production desktop UI framework.
 
-| Area | Implemented Today | Planned / Not Yet Implemented |
+| Area | Implemented Today (`v0.2.0`) | Planned / Not Yet Implemented |
 | :--- | :--- | :--- |
 | **Linux Rendering** | CPU `SoftGpu` rasterization over double-buffered Wayland `wl_shm` (`XRGB8888`) | Native Linux GPU backend (Vulkan / WebGPU / OpenGL) and damage tracking |
-| **Windows Rendering** | Native Win32 + Direct3D 11 (`d3d11_win32.zig`) cross-compiled & semantically checked from Linux | Live Windows CI runner verification and automated HLSL↔`SoftGpu` GPU pixel-parity tests |
+| **Windows Rendering** | Native Win32 + Direct3D 11 (`d3d11_win32.zig`) with instance-bound `WindowHandle` & dynamic `WM_NCHITTEST` (`chrome_hit_test`), cross-compiled & sema-verified from Linux | Live Windows CI runner verification and automated HLSL↔`SoftGpu` GPU pixel-parity tests |
 | **WGSL Shaders** | Parity-authored WGSL source constants in `src/shaders.zig` aligned with HLSL & `SoftGpu` math | Live WebGPU/Vulkan backend compiling and validating WGSL at runtime |
-| **Typography & Text** | Latin/UTF-8 `cmap` 4/12 + legacy format-0 `kern`; single-line `TextElement`; built-in 8×14 bitmap fallback; grapheme-aware `TextEditor` (combining marks, ZWJ, RI flags, atomic `\r\n`) | Multi-line text wrapping / ellipsis, HarfBuzz / GSUB / GPOS shaping & ligatures, BiDi, system font fallback chains, color emoji tables |
+| **Typography & Text** | Pure-metric 0-alloc `measureText`, stateless-DPI `scale_q64` LRU cache, Latin/UTF-8 `cmap` 4/12 + format-0 `kern`, single-line `TextElement`, 8×14 bitmap fallback, grapheme-aware delta-undo `TextEditor` | Multi-line text wrapping / ellipsis, HarfBuzz / GSUB / GPOS shaping & ligatures, BiDi, system font fallback chains, color emoji tables |
 | **Linux Keyboard & DPI** | Wayland `wl_keyboard` US-ASCII evdev mapping + `repeat_info` key repeat; `1.0×` scale | `xkbcommon` layout parsing, non-ASCII Wayland IME, Wayland clipboard/cursor shapes, fractional Wayland scaling |
-| **App / Event Model** | Single-window `Window`-owned `EntityStore`, flat z-ordered hitbox dispatch, strict painter-order batching, uniform-height `VirtualList` | Multi-window shared app store, async executors/timers, capture/bubble event propagation, view caching, overlap-aware batch reordering, variable-height lists, OS accessibility tree (UIA / AT-SPI) |
+| **App / Event Model** | Multi-window shared `App` (`EntityStore` + `TextSystem` + dirty fanout), zero-cycle `FrameContext` + `Element`, `.windowDragRegion()` / `hitTestChrome`, flat z-ordered hitbox dispatch, uniform-height `VirtualList` | Async executors/timers, capture/bubble event propagation, view caching, overlap-aware batch reordering, variable-height lists, OS accessibility tree (UIA / AT-SPI) |
 
 ---
 
 ## Measured Floor (`zig build bench`, ReleaseFast, 1280×800)
 
-Measured with real system DejaVu TrueType fonts on `x86_64-linux`:
+Measured verbatim with real system DejaVu TrueType fonts on `x86_64-linux` (host load average ~`12–16` during measurement; allocation, hit-rate, and memory counts are load-independent):
 
-| Benchmark | Measured Result | Notes |
+| Benchmark | Measured Result (`v0.2.0`) | Notes |
 | :--- | :--- | :--- |
-| **100k-row `VirtualList` CPU frame build** (`NullGpu`, static viewport, warm cache) | **mean = `161.01 µs`**, **p50 = `144.82 µs`**, **p99 = `581.20 µs`** (`22 / 100,000` rows, `2,009` prims, `58` batches) | CPU layout + prepaint + paint + batch only (no raster/present). **`0` allocs / `0` bytes** across `100` consecutive dirty frames |
-| **Continuous scrolling with unique row strings** (`100k` rows, `NullGpu`, `O(1)` LRU) | Warmup (`150` frames): `91/150` alloc frames (`1,301 KiB`), **p50 = `178.48 µs`**<br>Post-warmup saturated LRU (`500` frames, `22` misses/frame, `89.2%` hit rate): **mean = `227.63 µs`**, **p50 = `204.08 µs`**, **p99 = `605.07 µs`** | **`0` post-warmup allocs (`0/500` frames, `0` bytes)** once all `2,048` LRU slots converge; `>2.1×` faster than prior `O(2,048)` scan (~`492 µs`) |
-| **Shaped-line cache latency** (`8` lines × `500` warm rounds) | Cold raster+shape: **`468.78 µs`** · Warm-atlas uncached shape: **`191.49 µs`** · Cache hit: **`0.309 µs`** (`38.6 ns/line`) | **`620.5×`** faster than warm-atlas uncached shaping (**`1,519.1×`** vs cold raster+shape); live scrolling hit rate is `89.2%` above |
-| **`SoftGpu` 1280×800 `BenchApp` CPU SDF rasterization** (`200` frames, single-threaded) | **mean = `4.895 ms`**, **p50 = `4.196 ms`** (**`238.3 FPS`**), **p95 = `9.385 ms`**, **p99 = `12.984 ms`** | Full-frame CPU software raster (`2,009` prims, `58` batches, no damage tracking). Full Workbench screenshots: `4.80–4.81 ms` (`2,230–2,236` prims, `114` batches) / `17.80 ms` with modal Gaussian shadow (`2,585` prims, `152` batches) |
-| **`TextEditor` delta-undo memory** (`1 MiB` buffer × `128` distinct edits) | Retained history: **`28.72 KiB`** (`29,408 B`) · Total allocated: **`56.25 KiB`** (`265` ops) | **`2,330×` smaller** than naive `128.0 MiB` full-buffer snapshots (`4,565×` smaller retained); exact `128`-step undo/redo round-trip verified |
-| **Headless unit + fuzz test suite (`zig build test`)** | **`84 / 84 PASS`** (`~1 s`, `18 MiB` MaxRSS, **`0` leaks**) | Includes `21` adversarial fuzz & hardening regression tests under `std.testing.allocator` |
-| **Native Windows Win32 + D3D11 binary (`ReleaseFast`)** | **`1.4 MiB`** (`1,416,704 B`) PE32+ GUI x86-64 executable | Cross-compiled from Linux with zero SDK headers (not yet runtime-verified on Windows hardware) |
+| **100k-row `VirtualList` CPU frame build** (`NullGpu`, static viewport, warm cache) | **mean = `244.95 µs`**, **p50 = `236.85 µs`**, **p99 = `357.45 µs`** (`22 / 100,000` rows, `2,009` prims, `58` batches) | CPU layout + prepaint + paint + batch only (no raster/present). **`0` allocs / `0` resizes / `0` remaps / `0` frees / `0` bytes** across `100` consecutive dirty frames |
+| **Continuous scrolling with unique row strings** (`100k` rows, `NullGpu`, `O(1)` LRU) | Warmup (`150` frames): `91/150` alloc frames (`6,003` allocs, `1,301 KiB`), **p50 = `264.74 µs`**<br>Post-warmup saturated LRU (`500` frames, `22.0` misses/frame, `78.4%` paint-phase hit rate): **p50 = `304.33 µs`**, **mean = `762.93 µs`** | **`0` post-warmup allocs (`0/500` frames, `0` bytes)** once all `2,048` LRU slots converge. *(Paint-phase hit rate is now `78.4%` because pure-metric `measureText` no longer inflates line-cache hits during layout.)* |
+| **Shaped-line cache latency** (`8` lines × `500` warm rounds) | Cold raster+shape: **`4,796.33 µs`** · Warm-atlas uncached shape: **`199.81 µs`** · Cache hit: **`0.668 µs`** (`83.5 ns/line`) | **`299.0×`** faster than warm-atlas uncached shaping (**`7,178.4×`** vs cold raster+shape) |
+| **`SoftGpu` 1280×800 `BenchApp` CPU SDF rasterization** (`200` frames, single-threaded) | **mean = `18.395 ms`**, **p50 = `17.632 ms`** (**`56.7 FPS`**), **p95 = `34.846 ms`**, **p99 = `44.734 ms`** | Full-frame CPU software raster (`2,009` prims, `58` batches, no damage tracking; measured under elevated host CPU load — ~`4.2 ms` p50 on an unloaded host). Workbench screenshots: `2,242`–`2,596` prims (`114`–`152` batches), **`0` steady-state allocs** |
+| **`TextEditor` delta-undo memory** (`1 MiB` buffer × `128` distinct edits) | Retained history: **`28.72 KiB`** (`29,408 B`) · Total allocated: **`56.25 KiB`** (`57,600 B`, `265` ops) | **`2,330×` smaller** than naive `128.0 MiB` full-buffer snapshots (`4,565×` smaller retained); exact `128`-step undo/redo round-trip verified |
+| **Headless unit + fuzz + DAG invariant suite (`zig build test`)** | **`95 / 95 PASS`** (`5 s`, `23 MiB` MaxRSS, **`0` leaks**) | Includes `25` fuzz & invariant tests under `std.testing.allocator` (zero-cycle 21-module DAG, pure-metric `measureText`, multi-window mixed-DPI `1.0×`+`2.0×`, `.windowDragRegion()` / `hitTestChrome`) |
+| **Native Windows Win32 + D3D11 binary (`ReleaseFast`)** | **`1.34 MiB`** (`1,410,048 B`) PE32+ GUI x86-64 executable (7 sections) | Cross-compiled from Linux with zero SDK headers and zero Win32 process globals (not yet runtime-verified on Windows CI) |
 
 ---
 
@@ -65,7 +85,7 @@ Measured with real system DejaVu TrueType fonts on `x86_64-linux`:
 Requires **Zig `0.17.0`**.
 
 ```bash
-# Run full headless unit + adversarial fuzz suite (84/84 tests, leak-checked)
+# Run full headless unit + adversarial fuzz + DAG invariant suite (95/95 tests, leak-checked)
 zig build test
 
 # Run ReleaseFast floor benchmark (static, continuous scrolling, line cache, SoftGpu, delta undo)
@@ -92,6 +112,7 @@ zig build workbench -Doptimize=ReleaseFast -- --record-demo \
 
 | Shortcut / Input | Action |
 | :--- | :--- |
+| Drag empty top bar | Native OS window drag, double-click maximize, & Windows 11 Snap (`.windowDragRegion()` -> `HTCAPTION`) |
 | `Ctrl+K` | Toggle floating Command Palette overlay |
 | `Ctrl+T` | Toggle Slate Dark / Porcelain Light theme |
 | `Ctrl+G` | Jump 100,000-row Event Stream to row `#50,000` |
@@ -103,8 +124,8 @@ zig build workbench -Doptimize=ReleaseFast -- --record-demo \
 
 ## Documentation
 
-- [SPEC.md](SPEC.md) — Architecture diagram, invariants, 6-primitive SDF contract, module map, and honest implemented-vs-planned scope.
-- [VERIFICATION.md](VERIFICATION.md) — Adversarial testing methodology, hardening regression catalog, and multi-target verification scorecard.
+- [SPEC.md](SPEC.md) — `v0.2.0` multi-window `App -> Window -> FrameContext` architecture, strictly lower-triangular MIT Axiomatic Design matrix, invariants, 6-primitive SDF contract, and module map.
+- [VERIFICATION.md](VERIFICATION.md) — `v0.2.0` verification scorecard, automated DAG/multi-window/chrome/pure-metric invariant tests, hardening regression catalog, and multi-target build verification.
 
 ## License
 

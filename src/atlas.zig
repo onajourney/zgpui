@@ -81,6 +81,7 @@ const Plane = struct {
     shelves: std.ArrayList(Shelf) = .empty,
     next_y: u16 = 1,
     dirty: bool = false,
+    revision: u64 = 0,
     needs_reset: bool = false,
     generation: u32 = 1,
     overflows: u32 = 0,
@@ -112,7 +113,8 @@ const Plane = struct {
             .max_height = max_h,
             .allow_grow = allow_grow,
             .pixels = pixels,
-            .dirty = true,
+            .dirty = false,
+            .revision = 0,
         };
     }
 
@@ -131,6 +133,8 @@ const Plane = struct {
         self.tile_count = 0;
         self.needs_reset = false;
         self.dirty = true;
+        self.revision +%= 1;
+        if (self.revision == 0) self.revision = 1;
     }
 
     /// Grow the atlas plane in place (height or width, doubling up to `max_width`/`max_height`)
@@ -165,6 +169,8 @@ const Plane = struct {
             self.pixels = new_px;
             self.height = new_h;
             self.dirty = true;
+            self.revision +%= 1;
+            if (self.revision == 0) self.revision = 1;
             return true;
         } else {
             const new_w: u32 = @min(self.max_width, self.width * 2);
@@ -182,6 +188,8 @@ const Plane = struct {
             self.pixels = new_px;
             self.width = new_w;
             self.dirty = true;
+            self.revision +%= 1;
+            if (self.revision == 0) self.revision = 1;
             return true;
         }
     }
@@ -274,11 +282,24 @@ const Plane = struct {
             @memcpy(self.pixels[dst_start .. dst_start + row_bytes], src[src_start .. src_start + row_bytes]);
         }
         self.dirty = true;
+        self.revision +%= 1;
+        if (self.revision == 0) self.revision = 1;
         self.tile_count += 1;
     }
 
     fn pendingUpload(self: *const Plane) ?gpu.AtlasUpload {
         if (!self.dirty) return null;
+        return .{
+            .kind = self.kind,
+            .generation = self.generation,
+            .width = self.width,
+            .height = self.height,
+            .pixels = self.pixels,
+        };
+    }
+
+    fn uploadSnapshot(self: *const Plane) ?gpu.AtlasUpload {
+        if (self.revision == 0) return null;
         return .{
             .kind = self.kind,
             .generation = self.generation,
@@ -519,6 +540,24 @@ pub const GlyphAtlas = struct {
         };
     }
 
+    /// Monotonic revision counter for `kind` (`0` when freshly initialized with no uploads needed).
+    /// Enables multiple windows with independent GPU backends to share one `GlyphAtlas` cleanly.
+    pub fn uploadRevision(self: *const GlyphAtlas, kind: AtlasKind) u64 {
+        return switch (kind) {
+            .monochrome => self.mono.revision,
+            .polychrome => self.poly.revision,
+        };
+    }
+
+    /// Read-only upload view for `kind` whenever any tile/reset has occurred (`revision > 0`),
+    /// independent of single-GPU `markUploaded` clearing.
+    pub fn uploadSnapshot(self: *const GlyphAtlas, kind: AtlasKind) ?gpu.AtlasUpload {
+        return switch (kind) {
+            .monochrome => self.mono.uploadSnapshot(),
+            .polychrome => self.poly.uploadSnapshot(),
+        };
+    }
+
     pub fn markUploaded(self: *GlyphAtlas, kind: AtlasKind) void {
         switch (kind) {
             .monochrome => self.mono.dirty = false,
@@ -736,10 +775,10 @@ test "atlas shelf packing, gutter padding, dirty tracking, and polychrome icons"
     });
     defer atlas.deinit();
 
-    // Initial dirty state
-    try std.testing.expect(atlas.pendingUpload(.monochrome) != null);
-    atlas.markUploaded(.monochrome);
+    // Fresh empty atlas starts clean (zero wasted empty GPU uploads).
     try std.testing.expect(atlas.pendingUpload(.monochrome) == null);
+    try std.testing.expect(atlas.pendingUpload(.polychrome) == null);
+    try std.testing.expectEqual(@as(u64, 0), atlas.uploadRevision(.monochrome));
 
     var pix_a: [10 * 12]u8 = @splat(200);
     const key_a = GlyphKey{ .font_id = .sans, .codepoint = 'A', .size_quarter_px = 64 };
@@ -747,6 +786,10 @@ test "atlas shelf packing, gutter padding, dirty tracking, and polychrome icons"
     try std.testing.expectEqual(@as(u16, 1), t_a.x);
     try std.testing.expectEqual(@as(u16, 1), t_a.y);
     try std.testing.expect(atlas.pendingUpload(.monochrome) != null);
+    try std.testing.expectEqual(@as(u64, 1), atlas.uploadRevision(.monochrome));
+    atlas.markUploaded(.monochrome);
+    try std.testing.expect(atlas.pendingUpload(.monochrome) == null);
+    try std.testing.expect(atlas.uploadSnapshot(.monochrome) != null);
 
     var pix_b: [10 * 12]u8 = @splat(150);
     const key_b = GlyphKey{ .font_id = .sans, .codepoint = 'B', .size_quarter_px = 64 };

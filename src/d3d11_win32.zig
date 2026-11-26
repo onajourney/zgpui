@@ -5,6 +5,11 @@ const scene_mod = @import("scene.zig");
 const gpu_mod = @import("gpu.zig");
 const shaders = @import("shaders.zig");
 
+/// Optional callback queried by `WM_NCHITTEST` for interior points (logical coordinates).
+/// Return `.caption` to enable native Win32 drag, double-click maximize, and Windows 11 Snap;
+/// `.client` (and control button hits) keeps hover/click handling inside zgpui.
+pub const ChromeHitTestCallback = *const fn (userdata: *anyopaque, logical_pos: types.Point) types.ChromeHit;
+
 pub const WindowConfig = struct {
     title: []const u8 = "zgpui",
     width: u32 = 1280,
@@ -13,12 +18,13 @@ pub const WindowConfig = struct {
     /// When true, removes the redundant Win32 caption bar via WM_NCCALCSIZE so the app's
     /// unified top bar serves as the titlebar while keeping Windows 11 rounded corners & Snap.
     custom_titlebar: bool = true,
-    /// Logical width of the left brand drag strip (HTCAPTION) in the custom top bar.
-    titlebar_height: f32 = 44.0,
-    titlebar_drag_left: f32 = 180.0,
+    /// Dynamic chrome hit-test callback for `WM_NCHITTEST` interior points (logical coordinates).
+    /// When null, all interior points default to `.client` (`HTCLIENT`).
+    chrome_hit_test: ?ChromeHitTestCallback = null,
 };
 
 /// Callback invoked by the Win32 `GetMessageW` loop on input/resize/paint events.
+/// - `win_handle` is instance-bound to this HWND (multi-window safe, zero process globals).
 /// - When `event` is non-null: dispatch the input event to the zgpui `Window`.
 /// - When `event` is null (`WM_PAINT`): paint and present a frame into `backend_gpu`.
 /// Return `true` if another immediate redraw is needed (triggers `InvalidateRect`),
@@ -26,6 +32,7 @@ pub const WindowConfig = struct {
 pub const FrameCallback = *const fn (
     userdata: *anyopaque,
     backend_gpu: gpu_mod.Gpu,
+    win_handle: types.WindowHandle,
     event: ?types.InputEvent,
 ) anyerror!bool;
 
@@ -62,20 +69,17 @@ pub fn setClipboardText(text: []const u8) !void {
     }
 }
 
-pub fn minimizeActiveWindow() void {
-    if (comptime is_supported) Win32Impl.minimizeActiveWindow();
-}
+const WIN32_HTCLIENT: isize = 1;
+const WIN32_HTCAPTION: isize = 2;
 
-pub fn toggleMaximizeActiveWindow() void {
-    if (comptime is_supported) Win32Impl.toggleMaximizeActiveWindow();
-}
-
-pub fn closeActiveWindow() void {
-    if (comptime is_supported) Win32Impl.closeActiveWindow();
-}
-
-pub fn setCursorStyle(style: types.CursorStyle) void {
-    if (comptime is_supported) Win32Impl.setCursorStyle(style);
+/// Maps platform-agnostic `ChromeHit` classifications to Win32 `WM_NCHITTEST` results.
+/// `.caption` yields `HTCAPTION` (native drag, double-click maximize, Windows 11 Snap), while
+/// `.client`/`.minimize`/`.maximize`/`.close` yield `HTCLIENT` so zgpui renders hover/click states.
+fn mapChromeHit(hit: types.ChromeHit) isize {
+    return switch (hit) {
+        .caption => WIN32_HTCAPTION,
+        .client, .minimize, .maximize, .close => WIN32_HTCLIENT,
+    };
 }
 
 /// Lossy UTF-16LE -> valid UTF-8 decoder replacing unpaired surrogates with U+FFFD.
@@ -283,8 +287,8 @@ const Win32Impl = struct {
     const SW_MINIMIZE: INT = 6;
     const SW_RESTORE: INT = 9;
     const GWLP_USERDATA: INT = -21;
-    const HTCLIENT: LRESULT = 1;
-    const HTCAPTION: LRESULT = 2;
+    const HTCLIENT: LRESULT = WIN32_HTCLIENT;
+    const HTCAPTION: LRESULT = WIN32_HTCAPTION;
     const HTLEFT: LRESULT = 10;
     const HTRIGHT: LRESULT = 11;
     const HTTOP: LRESULT = 12;
@@ -725,6 +729,7 @@ const Win32Impl = struct {
     extern "user32" fn GetDC(hWnd: ?HWND) callconv(.winapi) ?HDC;
     extern "user32" fn ReleaseDC(hWnd: ?HWND, hDC: HDC) callconv(.winapi) INT;
     extern "user32" fn SetProcessDPIAware() callconv(.winapi) BOOL;
+    extern "user32" fn GetActiveWindow() callconv(.winapi) ?HWND;
     extern "user32" fn OpenClipboard(hWndNewOwner: ?HWND) callconv(.winapi) BOOL;
     extern "user32" fn CloseClipboard() callconv(.winapi) BOOL;
     extern "user32" fn EmptyClipboard() callconv(.winapi) BOOL;
@@ -1516,24 +1521,6 @@ const Win32Impl = struct {
     // Win32 Window, 0%-Idle-CPU GetMessageW Loop, Input & IME Translation
     // ------------------------------------------------------------------------
 
-    var active_hwnd: ?HWND = null;
-    var active_state: ?*WindowState = null;
-    var active_cursor: types.CursorStyle = .arrow;
-
-    pub fn minimizeActiveWindow() void {
-        if (active_hwnd) |hwnd| _ = ShowWindow(hwnd, SW_MINIMIZE);
-    }
-
-    pub fn toggleMaximizeActiveWindow() void {
-        if (active_hwnd) |hwnd| {
-            _ = ShowWindow(hwnd, if (IsZoomed(hwnd) != 0) SW_RESTORE else SW_MAXIMIZE);
-        }
-    }
-
-    pub fn closeActiveWindow() void {
-        if (active_hwnd) |hwnd| _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
-    }
-
     fn cursorResourceId(style: types.CursorStyle) usize {
         return switch (style) {
             .arrow => IDC_ARROW,
@@ -1544,31 +1531,57 @@ const Win32Impl = struct {
         };
     }
 
-    pub fn setCursorStyle(style: types.CursorStyle) void {
-        const changed = (active_cursor != style);
-        active_cursor = style;
-        if (active_state) |st| {
-            st.cursor_style = style;
-        }
-        if (changed) {
-            _ = SetCursor(LoadCursorW(null, cursorResourceId(style)));
-        }
-    }
-
     const WindowState = struct {
         allocator: std.mem.Allocator,
         hwnd: HWND,
         d3d: ?Backend,
         scale_factor: f32,
         custom_titlebar: bool,
-        titlebar_height: f32,
-        titlebar_drag_left: f32,
+        chrome_hit_test: ?ChromeHitTestCallback,
         userdata: *anyopaque,
         callback: FrameCallback,
         high_surrogate: u16 = 0,
         cursor_style: types.CursorStyle = .arrow,
         captured_buttons: u8 = 0,
         tracking_mouse_leave: bool = false,
+
+        const control_vtable = types.WindowControlVTable{
+            .minimize = minimizeVTable,
+            .toggle_maximize = toggleMaximizeVTable,
+            .close = closeVTable,
+            .set_cursor = setCursorVTable,
+        };
+
+        pub fn windowHandle(self: *WindowState) types.WindowHandle {
+            return .{
+                .ptr = self,
+                .vtable = &control_vtable,
+            };
+        }
+
+        fn minimizeVTable(ptr: *anyopaque) void {
+            const self: *WindowState = @ptrCast(@alignCast(ptr));
+            _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+        }
+
+        fn toggleMaximizeVTable(ptr: *anyopaque) void {
+            const self: *WindowState = @ptrCast(@alignCast(ptr));
+            _ = ShowWindow(self.hwnd, if (IsZoomed(self.hwnd) != 0) SW_RESTORE else SW_MAXIMIZE);
+        }
+
+        fn closeVTable(ptr: *anyopaque) void {
+            const self: *WindowState = @ptrCast(@alignCast(ptr));
+            _ = PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+        }
+
+        fn setCursorVTable(ptr: *anyopaque, style: types.CursorStyle) void {
+            const self: *WindowState = @ptrCast(@alignCast(ptr));
+            const changed = (self.cursor_style != style);
+            self.cursor_style = style;
+            if (changed) {
+                _ = SetCursor(LoadCursorW(null, cursorResourceId(style)));
+            }
+        }
 
         fn recoverDevice(self: *WindowState) void {
             var mono_buf: std.ArrayList(u8) = .empty;
@@ -1623,7 +1636,7 @@ const Win32Impl = struct {
         fn dispatch(self: *WindowState, event: ?types.InputEvent) void {
             if (self.d3d == null) self.recoverDevice();
             const d3d_ptr = &(self.d3d orelse return);
-            const needs_repaint = self.callback(self.userdata, d3d_ptr.gpu(), event) catch |err| {
+            const needs_repaint = self.callback(self.userdata, d3d_ptr.gpu(), self.windowHandle(), event) catch |err| {
                 if (err == error.DeviceLost or err == error.D3D11MapFailed) {
                     self.recoverDevice();
                 }
@@ -1836,16 +1849,17 @@ const Win32Impl = struct {
                             }
 
                             var pt = POINT{ .x = sx, .y = sy };
-                            _ = ScreenToClient(hwnd, &pt);
-                            var cr: RECT = undefined;
-                            const client_w: i32 = if (GetClientRect(hwnd, &cr) != 0) (cr.right - cr.left) else w;
-                            const tb_h: i32 = @intFromFloat(s.titlebar_height * s.scale_factor);
-                            const drag_w: i32 = @min(
-                                @as(i32, @intFromFloat(s.titlebar_drag_left * s.scale_factor)),
-                                @divTrunc(@max(0, client_w), 2),
-                            );
-                            if (pt.y >= 0 and pt.y < tb_h and pt.x >= 0 and pt.x < drag_w) {
-                                return HTCAPTION;
+                            if (ScreenToClient(hwnd, &pt) != 0) {
+                                const inv = if (std.math.isFinite(s.scale_factor) and s.scale_factor > 0.0) (1.0 / s.scale_factor) else 1.0;
+                                const logical_pos = types.Point{
+                                    .x = @as(f32, @floatFromInt(pt.x)) * inv,
+                                    .y = @as(f32, @floatFromInt(pt.y)) * inv,
+                                };
+                                const hit: types.ChromeHit = if (s.chrome_hit_test) |hit_fn|
+                                    hit_fn(s.userdata, logical_pos)
+                                else
+                                    .client;
+                                return mapChromeHit(hit);
                             }
                             return HTCLIENT;
                         }
@@ -2148,20 +2162,12 @@ const Win32Impl = struct {
             .d3d = try Backend.init(allocator, hwnd, @max(1, @as(u32, @intCast(clamped_w))), @max(1, @as(u32, @intCast(clamped_h))), scale),
             .scale_factor = scale,
             .custom_titlebar = config.custom_titlebar,
-            .titlebar_height = config.titlebar_height,
-            .titlebar_drag_left = config.titlebar_drag_left,
+            .chrome_hit_test = config.chrome_hit_test,
             .userdata = userdata,
             .callback = callback,
-            .cursor_style = active_cursor,
+            .cursor_style = .arrow,
         };
         defer if (state.d3d) |*d3d| d3d.deinit();
-        active_hwnd = hwnd;
-        active_state = &state;
-        defer {
-            active_state = null;
-            active_hwnd = null;
-            active_cursor = .arrow;
-        }
         _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, @bitCast(@intFromPtr(&state)));
         defer _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
 
@@ -2195,7 +2201,7 @@ const Win32Impl = struct {
     }
 
     pub fn getClipboardText(allocator: std.mem.Allocator) !?[]u8 {
-        if (OpenClipboard(active_hwnd) == 0) return null;
+        if (OpenClipboard(GetActiveWindow()) == 0) return null;
         defer _ = CloseClipboard();
         const handle = GetClipboardData(CF_UNICODETEXT) orelse return null;
         const max_units = GlobalSize(@ptrCast(handle)) / @sizeOf(u16);
@@ -2217,7 +2223,7 @@ const Win32Impl = struct {
             utf16_len += if (cp < 0x10000) 1 else 2;
         }
 
-        if (OpenClipboard(active_hwnd) == 0) return error.ClipboardOpenFailed;
+        if (OpenClipboard(GetActiveWindow()) == 0) return error.ClipboardOpenFailed;
         defer _ = CloseClipboard();
         _ = EmptyClipboard();
 
@@ -2253,10 +2259,31 @@ const Win32Impl = struct {
 
 test "d3d11_win32 compiles cleanly on host and exposes stable cross-platform surface" {
     try std.testing.expectEqual(builtin.os.tag == .windows, is_supported);
-    // setCursorStyle must be callable on all platforms (no-op on non-Windows).
-    setCursorStyle(.ibeam);
-    setCursorStyle(.pointer);
-    setCursorStyle(.arrow);
+
+    // Zero hard-coded chrome geometry fields on WindowConfig; dynamic chrome_hit_test only.
+    comptime {
+        std.debug.assert(!@hasField(WindowConfig, "titlebar_height"));
+        std.debug.assert(!@hasField(WindowConfig, "titlebar_drag_left"));
+        std.debug.assert(@hasField(WindowConfig, "chrome_hit_test"));
+        std.debug.assert(!@hasDecl(@This(), "minimizeActiveWindow"));
+        std.debug.assert(!@hasDecl(@This(), "toggleMaximizeActiveWindow"));
+        std.debug.assert(!@hasDecl(@This(), "closeActiveWindow"));
+        std.debug.assert(!@hasDecl(@This(), "setCursorStyle"));
+    }
+
+    const cfg = WindowConfig{};
+    try std.testing.expect(cfg.chrome_hit_test == null);
+    try std.testing.expectEqual(WIN32_HTCAPTION, mapChromeHit(.caption));
+    try std.testing.expectEqual(WIN32_HTCLIENT, mapChromeHit(.client));
+    try std.testing.expectEqual(WIN32_HTCLIENT, mapChromeHit(.minimize));
+    try std.testing.expectEqual(WIN32_HTCLIENT, mapChromeHit(.maximize));
+    try std.testing.expectEqual(WIN32_HTCLIENT, mapChromeHit(.close));
+
+    // Instance-bound WindowHandle noop is safe on all platforms.
+    types.WindowHandle.noop.minimize();
+    types.WindowHandle.noop.toggleMaximize();
+    types.WindowHandle.noop.close();
+    types.WindowHandle.noop.setCursorStyle(.pointer);
 
     // Lossy UTF-16LE decoder tolerates valid surrogates (U+1F600) and unpaired high/low surrogates (-> U+FFFD).
     const sample = [_]u16{ 'A', 0x65E5, 0xD83D, 0xDE00, 0xD800, '!', 0xDC00, 'Z' };
@@ -2279,9 +2306,10 @@ test "d3d11_win32 compiles cleanly on host and exposes stable cross-platform sur
         _ = &D3D11Gpu.drawScene;
         _ = &D3D11Gpu.present;
         _ = &D3D11Gpu.stats;
+        _ = &Win32Impl.WindowState.windowHandle;
+        _ = &Win32Impl.wndProc;
         _ = &run;
         _ = &getClipboardText;
         _ = &setClipboardText;
-        _ = &setCursorStyle;
     }
 }

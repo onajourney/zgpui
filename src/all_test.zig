@@ -7,6 +7,8 @@ comptime {
     _ = @import("entity.zig");
     _ = @import("focus.zig");
     _ = @import("layout.zig");
+    _ = @import("app.zig");
+    _ = @import("frame.zig");
     _ = @import("element.zig");
     _ = @import("window.zig");
     _ = @import("test_platform.zig");

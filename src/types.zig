@@ -386,6 +386,47 @@ pub const CursorStyle = enum(u8) {
     resize_ns,
 };
 
+/// Window chrome hit-test classification returned to OS backends (e.g. Win32 WM_NCHITTEST).
+/// Decouples OS titlebar drag zones from hard-coded pixel constants.
+pub const ChromeHit = enum(u8) {
+    client,
+    caption,
+    minimize,
+    maximize,
+    close,
+};
+
+/// Instance-bound OS window control vtable (eliminates process-global HWND singletons).
+pub const WindowControlVTable = struct {
+    minimize: *const fn (ptr: *anyopaque) void,
+    toggle_maximize: *const fn (ptr: *anyopaque) void,
+    close: *const fn (ptr: *anyopaque) void,
+    set_cursor: *const fn (ptr: *anyopaque, style: CursorStyle) void,
+};
+
+pub const WindowHandle = struct {
+    ptr: ?*anyopaque = null,
+    vtable: ?*const WindowControlVTable = null,
+
+    pub const noop: WindowHandle = .{};
+
+    pub fn minimize(self: WindowHandle) void {
+        if (self.ptr) |p| if (self.vtable) |v| v.minimize(p);
+    }
+
+    pub fn toggleMaximize(self: WindowHandle) void {
+        if (self.ptr) |p| if (self.vtable) |v| v.toggle_maximize(p);
+    }
+
+    pub fn close(self: WindowHandle) void {
+        if (self.ptr) |p| if (self.vtable) |v| v.close(p);
+    }
+
+    pub fn setCursorStyle(self: WindowHandle, style: CursorStyle) void {
+        if (self.ptr) |p| if (self.vtable) |v| v.set_cursor(p, style);
+    }
+};
+
 /// Sanitize an untrusted/caller float: replace NaN/inf with fallback.
 pub fn sanitizeFloat(v: f32, fallback: f32) f32 {
     if (!std.math.isFinite(v)) return fallback;

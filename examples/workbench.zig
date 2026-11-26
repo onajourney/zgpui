@@ -7,6 +7,8 @@ const scene_mod = zgpui.scene;
 const gpu_mod = zgpui.gpu;
 const focus_mod = zgpui.focus;
 const layout_mod = zgpui.layout;
+const app_mod = zgpui.app;
+const frame_mod = zgpui.frame;
 const element_mod = zgpui.element;
 const window_mod = zgpui.window;
 const atlas_mod = zgpui.atlas;
@@ -19,6 +21,7 @@ const test_platform = zgpui.test_platform;
 
 const Bounds = types.Bounds;
 const BoxShadow = types.BoxShadow;
+const ChromeHit = types.ChromeHit;
 const Corners = types.Corners;
 const Edges = types.Edges;
 const FocusId = types.FocusId;
@@ -31,12 +34,15 @@ const Point = types.Point;
 const Rgba = types.Rgba;
 const Size = types.Size;
 const AtlasTile = types.AtlasTile;
+const WindowHandle = types.WindowHandle;
 const ContentMask = scene_mod.ContentMask;
 const PathVertex = scene_mod.PathVertex;
 const ActionId = focus_mod.ActionId;
+const App = app_mod.App;
+const FrameContext = frame_mod.FrameContext;
+const ClickEvent = frame_mod.ClickEvent;
 const Element = element_mod.Element;
 const Window = window_mod.Window;
-const ClickEvent = window_mod.ClickEvent;
 const TextRun = text_mod.TextRun;
 const TextSystem = text_mod.TextSystem;
 const TextEditor = editor_mod.TextEditor;
@@ -376,9 +382,9 @@ pub const WorkbenchApp = struct {
     editor_gutter_w: f32 = 50.0,
 
     pub fn snapshotTelemetry(self: *WorkbenchApp, win: *const Window, frame_us: u64) void {
-        const st = win.scene.stats();
-        const ast = win.text_system.atlas.stats();
-        const cs = win.text_system.cacheStats();
+        const st = win.sceneConst().stats();
+        const ast = win.textSystemConst().atlas.stats();
+        const cs = win.textSystemConst().cacheStats();
         self.last_primitives = st.totalPrimitives();
         self.last_batches = st.batches;
         if (frame_us > 0) self.last_frame_us = frame_us;
@@ -407,15 +413,13 @@ pub const WorkbenchApp = struct {
 
     /// Attach entities, focus tree, contextual keymaps, and pre-bake polychrome atlas icons once.
     pub fn attachToWindow(self: *WorkbenchApp, win: *Window) !void {
-        win.entities.bindDirtyFlag(&win.dirty);
-
-        self.workspace_entity = try win.entities.create(WorkspaceEntity, .{
+        self.workspace_entity = try win.entities().create(WorkspaceEntity, .{
             .active_tab = self.active_tab,
             .theme_kind = self.theme_kind,
             .palette_open = self.palette_open,
             .palette_selected = self.palette_selected,
         });
-        self.telemetry_entity = try win.entities.create(TelemetryEntity, .{});
+        self.telemetry_entity = try win.entities().create(TelemetryEntity, .{});
 
         // Build FocusTree ancestry.
         self.workspace_focus = try win.focus.createHandleWithOptions(.{
@@ -458,7 +462,7 @@ pub const WorkbenchApp = struct {
         win.setTextInputHandler(self, onTextInput);
 
         // Pre-bake all polychrome icons into the RGBA8 atlas ONCE (0 steady-state allocs).
-        const atl = &win.text_system.atlas;
+        const atl = &win.textSystem().atlas;
         self.icons = .{
             .brand = try atl.insertPolychromeIcon(.brand, 20),
             .file = try atl.insertPolychromeIcon(.file, 14),
@@ -509,34 +513,34 @@ pub const WorkbenchApp = struct {
         }
     }
 
-    pub fn toggleTheme(self: *WorkbenchApp, win: *Window) void {
+    pub fn toggleTheme(self: *WorkbenchApp, frame: *FrameContext) void {
         self.theme_kind = if (self.theme_kind == .dark) .light else .dark;
         // Refresh diagnostic colors for the active theme.
         const theme = Theme.forKind(self.theme_kind);
         for (self.editor.diagnostics.items, 0..) |*diag, i| {
             diag.color = if (i == 0) theme.coral else theme.amber;
         }
-        if (win.entities.getMut(self.workspace_entity)) |ws| {
+        if (frame.entities.getMut(self.workspace_entity)) |ws| {
             ws.theme_kind = self.theme_kind;
-            win.entities.notifyEntity(self.workspace_entity);
+            frame.entities.notifyEntity(self.workspace_entity);
         }
-        win.markDirty();
+        frame.markDirty();
     }
 
-    pub fn setPaletteOpen(self: *WorkbenchApp, open: bool, win: *Window) void {
+    pub fn setPaletteOpen(self: *WorkbenchApp, open: bool, frame: *FrameContext) void {
         self.palette_open = open;
         self.palette_selected = 0;
         if (open) {
             self.palette_input.setText("") catch {};
-            _ = win.focus.focus(self.palette_focus);
+            _ = frame.focus.focus(self.palette_focus);
         } else {
-            _ = win.focus.focus(self.editor_focus);
+            _ = frame.focus.focus(self.editor_focus);
         }
-        if (win.entities.getMut(self.workspace_entity)) |ws| {
+        if (frame.entities.getMut(self.workspace_entity)) |ws| {
             ws.palette_open = open;
-            win.entities.notifyEntity(self.workspace_entity);
+            frame.entities.notifyEntity(self.workspace_entity);
         }
-        win.markDirty();
+        frame.markDirty();
     }
 
     fn matchesPaletteFilter(self: *const WorkbenchApp, cmd: PaletteCommand) bool {
@@ -563,9 +567,9 @@ pub const WorkbenchApp = struct {
         return null;
     }
 
-    fn executePaletteCommand(self: *WorkbenchApp, kind: PaletteCmdKind, win: *Window) void {
+    fn executePaletteCommand(self: *WorkbenchApp, kind: PaletteCmdKind, frame: *FrameContext) void {
         switch (kind) {
-            .toggle_theme => self.toggleTheme(win),
+            .toggle_theme => self.toggleTheme(frame),
             .open_layout => {
                 self.loadTabDocument(0) catch {};
             },
@@ -576,14 +580,14 @@ pub const WorkbenchApp = struct {
                 self.loadTabDocument(2) catch {};
             },
             .jump_50k => {
-                win.setScrollOffset(EVENT_SCROLL_ID, .{ .x = 0, .y = 49_999.0 * EVENT_ROW_HEIGHT }) catch {};
+                frame.setScrollOffset(EVENT_SCROLL_ID, .{ .x = 0, .y = 49_999.0 * EVENT_ROW_HEIGHT }) catch {};
             },
             .scroll_top => {
-                win.setScrollOffset(EVENT_SCROLL_ID, Point.zero) catch {};
+                frame.setScrollOffset(EVENT_SCROLL_ID, Point.zero) catch {};
             },
             .close_palette => {},
         }
-        self.setPaletteOpen(false, win);
+        self.setPaletteOpen(false, frame);
     }
 
     // ---- Window Event Callbacks ----
@@ -591,18 +595,18 @@ pub const WorkbenchApp = struct {
     fn onAction(ctx: ?*anyopaque, action: ActionId, win: *Window) bool {
         const self: *WorkbenchApp = @ptrCast(@alignCast(ctx orelse return false));
         if (action == ACT_TOGGLE_PALETTE) {
-            self.setPaletteOpen(!self.palette_open, win);
+            self.setPaletteOpen(!self.palette_open, win.frameContext());
             return true;
         }
         if (action == ACT_CLOSE_PALETTE) {
             if (self.palette_open) {
-                self.setPaletteOpen(false, win);
+                self.setPaletteOpen(false, win.frameContext());
                 return true;
             }
             return false;
         }
         if (action == ACT_TOGGLE_THEME) {
-            self.toggleTheme(win);
+            self.toggleTheme(win.frameContext());
             return true;
         }
         if (action == ACT_JUMP_50K) {
@@ -621,7 +625,7 @@ pub const WorkbenchApp = struct {
         }
         if (action == ACT_EXEC_PALETTE and self.palette_open) {
             if (self.nthFilteredCommand(self.palette_selected)) |cmd| {
-                self.executePaletteCommand(cmd.kind, win);
+                self.executePaletteCommand(cmd.kind, win.frameContext());
             }
             return true;
         }
@@ -675,59 +679,59 @@ pub const WorkbenchApp = struct {
         return false;
     }
 
-    fn onThemeClick(ctx: ?*anyopaque, _: ClickEvent, win: *Window) void {
+    fn onThemeClick(ctx: ?*anyopaque, _: ClickEvent, frame: *FrameContext) void {
         const self: *WorkbenchApp = @ptrCast(@alignCast(ctx orelse return));
-        self.toggleTheme(win);
+        self.toggleTheme(frame);
     }
 
-    fn onPaletteBtnClick(ctx: ?*anyopaque, _: ClickEvent, win: *Window) void {
+    fn onPaletteBtnClick(ctx: ?*anyopaque, _: ClickEvent, frame: *FrameContext) void {
         const self: *WorkbenchApp = @ptrCast(@alignCast(ctx orelse return));
-        self.setPaletteOpen(!self.palette_open, win);
+        self.setPaletteOpen(!self.palette_open, frame);
     }
 
-    fn onBackdropClick(ctx: ?*anyopaque, _: ClickEvent, win: *Window) void {
+    fn onBackdropClick(ctx: ?*anyopaque, _: ClickEvent, frame: *FrameContext) void {
         const self: *WorkbenchApp = @ptrCast(@alignCast(ctx orelse return));
-        self.setPaletteOpen(false, win);
+        self.setPaletteOpen(false, frame);
     }
 
-    fn onWinControlClick(_: ?*anyopaque, ev: ClickEvent, _: *Window) void {
+    fn onWinControlClick(_: ?*anyopaque, ev: ClickEvent, frame: *FrameContext) void {
         if (ev.element_id == ID_WIN_MIN) {
-            d3d11_mod.minimizeActiveWindow();
+            frame.window_handle.minimize();
         } else if (ev.element_id == ID_WIN_MAX) {
-            d3d11_mod.toggleMaximizeActiveWindow();
+            frame.window_handle.toggleMaximize();
         } else if (ev.element_id == ID_WIN_CLOSE) {
-            d3d11_mod.closeActiveWindow();
+            frame.window_handle.close();
         }
     }
 
-    fn onTabOrTreeClick(ctx: ?*anyopaque, ev: ClickEvent, win: *Window) void {
+    fn onTabOrTreeClick(ctx: ?*anyopaque, ev: ClickEvent, frame: *FrameContext) void {
         const self: *WorkbenchApp = @ptrCast(@alignCast(ctx orelse return));
         if (ev.element_id >= ID_TAB_BASE and ev.element_id < ID_TAB_BASE + TAB_DOCS.len) {
             const tab_idx: usize = @intCast(ev.element_id - ID_TAB_BASE);
             self.loadTabDocument(tab_idx) catch {};
-            _ = win.focus.focus(self.editor_focus);
-            win.markDirty();
+            _ = frame.focus.focus(self.editor_focus);
+            frame.markDirty();
         } else if (ev.element_id >= ID_TREE_BASE and ev.element_id < ID_TREE_BASE + EXPLORER_TREE.len) {
             const entry_idx: usize = @intCast(ev.element_id - ID_TREE_BASE);
             if (EXPLORER_TREE[entry_idx].tab_index) |tab_idx| {
                 self.loadTabDocument(tab_idx) catch {};
-                _ = win.focus.focus(self.editor_focus);
-                win.markDirty();
+                _ = frame.focus.focus(self.editor_focus);
+                frame.markDirty();
             }
         }
     }
 
-    fn onPaletteItemClick(ctx: ?*anyopaque, ev: ClickEvent, win: *Window) void {
+    fn onPaletteItemClick(ctx: ?*anyopaque, ev: ClickEvent, frame: *FrameContext) void {
         const self: *WorkbenchApp = @ptrCast(@alignCast(ctx orelse return));
         if (ev.element_id >= ID_PALETTE_ITEM_BASE and ev.element_id < ID_PALETTE_ITEM_BASE + PALETTE_COMMANDS.len) {
             const idx: usize = @intCast(ev.element_id - ID_PALETTE_ITEM_BASE);
-            self.executePaletteCommand(PALETTE_COMMANDS[idx].kind, win);
+            self.executePaletteCommand(PALETTE_COMMANDS[idx].kind, frame);
         }
     }
 
-    fn onEditorClick(ctx: ?*anyopaque, ev: ClickEvent, win: *Window) void {
+    fn onEditorClick(ctx: ?*anyopaque, ev: ClickEvent, frame: *FrameContext) void {
         const self: *WorkbenchApp = @ptrCast(@alignCast(ctx orelse return));
-        _ = win.focus.focus(self.editor_focus);
+        _ = frame.focus.focus(self.editor_focus);
 
         const rel_y = @max(0.0, ev.position.y - self.editor_content_origin.y);
         const rel_x = @max(0.0, ev.position.x - (self.editor_content_origin.x + self.editor_gutter_w + 10.0));
@@ -741,7 +745,7 @@ pub const WorkbenchApp = struct {
             while (line_end < src.len and src[line_end] != '\n') : (line_end += 1) {}
             if (line_idx == target_line or line_end == src.len) {
                 const line_slice = src[pos..line_end];
-                if (win.text_system.shapeLine(line_slice, .mono, 13.0)) |shaped| {
+                if (frame.text_system.shapeLineScaled(line_slice, .mono, 13.0, frame.scale_factor)) |shaped| {
                     const col_byte = shaped.byteIndexForX(rel_x);
                     self.editor.setCursor(pos + col_byte, ev.modifiers.shift);
                 } else |_| {
@@ -752,14 +756,14 @@ pub const WorkbenchApp = struct {
             line_idx += 1;
             pos = line_end + 1;
         }
-        win.markDirty();
+        frame.markDirty();
     }
 
     // ---- View Construction (100% Frame-Arena Allocated!) ----
 
     pub fn buildRoot(self: *WorkbenchApp, win: *Window) !*Element {
         const theme = Theme.forKind(self.theme_kind);
-        win.scene.clear_color = theme.bg_app;
+        win.scene().clear_color = theme.bg_app;
 
         var root = (try win.div())
             .flexCol()
@@ -799,7 +803,8 @@ pub const WorkbenchApp = struct {
             .justifyBetween()
             .px(12)
             .bg(theme.bg_surface)
-            .borderBottom(1, theme.border);
+            .borderBottom(1, theme.border)
+            .windowDragRegion();
 
         // Left group: Brand badge + Open File Tabs
         var left = (try win.div())
@@ -1030,7 +1035,7 @@ pub const WorkbenchApp = struct {
         _ = side.child(top);
 
         // Bottom System Metrics Card + Vector PathDraw Sparkline (reads snapshotted telemetry so steady frames do 0 allocs!)
-        const ent_count = win.entities.count();
+        const ent_count = win.entitiesConst().count();
 
         var card = (try win.div())
             .flexCol()
@@ -1052,9 +1057,9 @@ pub const WorkbenchApp = struct {
         _ = card_hdr.child(try win.text("SYSTEM METRICS", .sans_bold, 11.0, theme.text_primary));
         _ = card.child(card_hdr);
 
-        const glyph_cnt = if (self.cached_glyph_count > 0) self.cached_glyph_count else win.text_system.atlas.stats().mono_glyph_count;
-        const used_y = if (self.cached_atlas_used_y > 0) self.cached_atlas_used_y else win.text_system.atlas.stats().mono_used_y;
-        const line_cnt = if (self.cached_line_entries > 0) self.cached_line_entries else win.text_system.cacheStats().entries;
+        const glyph_cnt = if (self.cached_glyph_count > 0) self.cached_glyph_count else win.textSystemConst().atlas.stats().mono_glyph_count;
+        const used_y = if (self.cached_atlas_used_y > 0) self.cached_atlas_used_y else win.textSystemConst().atlas.stats().mono_used_y;
+        const line_cnt = if (self.cached_line_entries > 0) self.cached_line_entries else win.textSystemConst().cacheStats().entries;
 
         const atlas_str = try win.frameAllocPrint("{d} gl · {d}px", .{ glyph_cnt, used_y });
         const cache_str = try win.frameAllocPrint("{d} lines", .{line_cnt});
@@ -1289,7 +1294,7 @@ pub const WorkbenchApp = struct {
             .borderTop(1, theme.border);
 
         const theme_name = if (self.theme_kind == .dark) "Slate Dark" else "Porcelain Light";
-        const left_txt = try win.frameAllocPrint("zgpui v0.1.1  ·  Theme: {s}  ·  6-Primitive SDF Pipeline", .{theme_name});
+        const left_txt = try win.frameAllocPrint("zgpui v0.2.0  ·  Theme: {s}  ·  6-Primitive SDF Pipeline", .{theme_name});
         _ = bar.child(try win.text(left_txt, .mono, 11.0, theme.text_muted));
         _ = bar.child(try win.text("Ctrl+K Palette   ·   Ctrl+T Theme   ·   Ctrl+G Row #50k   ·   Scroll Table", .mono, 11.0, theme.text_muted));
         return bar.intoElement();
@@ -1461,13 +1466,13 @@ pub const WorkbenchApp = struct {
 
     // ---- Custom Painters ----
 
-    fn paintSparklinePath(ctx: ?*anyopaque, bounds: Bounds, mask: ContentMask, win: *Window) anyerror!void {
+    fn paintSparklinePath(ctx: ?*anyopaque, bounds: Bounds, mask: ContentMask, frame: *FrameContext) anyerror!void {
         const self: *WorkbenchApp = @ptrCast(@alignCast(ctx orelse return));
         const theme = Theme.forKind(self.theme_kind);
         if (bounds.isEmpty() or mask.bounds.isEmpty()) return;
 
         // Subtle chart frame
-        try win.scene.insertQuad(.{
+        try frame.scene.insertQuad(.{
             .bounds = bounds,
             .content_mask = mask,
             .corner_radii = Corners.all(5),
@@ -1501,7 +1506,7 @@ pub const WorkbenchApp = struct {
             verts[base_idx + 4] = .{ .x = x1, .y = base_y };
             verts[base_idx + 5] = .{ .x = x0, .y = base_y };
         }
-        try win.scene.insertPath(inner, mask.intersect(bounds), theme.accent.withAlpha(0.32), &verts);
+        try frame.scene.insertPath(inner, mask.intersect(bounds), theme.accent.withAlpha(0.32), &verts);
 
         // Top highlight ribbon along sparkline crest
         var crest: [(samples.len - 1) * 6]PathVertex = undefined;
@@ -1519,17 +1524,17 @@ pub const WorkbenchApp = struct {
             crest[base_idx + 4] = .{ .x = x1, .y = y1 + 2.0 };
             crest[base_idx + 5] = .{ .x = x0, .y = y0 + 2.0 };
         }
-        try win.scene.insertPath(inner, mask.intersect(bounds), theme.accent, &crest);
+        try frame.scene.insertPath(inner, mask.intersect(bounds), theme.accent, &crest);
     }
 
-    fn paintCodeEditor(ctx: ?*anyopaque, bounds: Bounds, mask: ContentMask, win: *Window) anyerror!void {
+    fn paintCodeEditor(ctx: ?*anyopaque, bounds: Bounds, mask: ContentMask, frame: *FrameContext) anyerror!void {
         const self: *WorkbenchApp = @ptrCast(@alignCast(ctx orelse return));
         const theme = Theme.forKind(self.theme_kind);
         const clip = mask.intersect(bounds);
         if (clip.bounds.isEmpty()) return;
 
         const font_size: f32 = 13.0;
-        const metrics = win.text_system.lineMetrics(.mono, font_size);
+        const metrics = frame.text_system.lineMetrics(.mono, font_size);
         const line_h: f32 = @max(20.0, @ceil(metrics.line_height + 4.0));
         const gutter_w: f32 = 50.0;
         const pad_top: f32 = 10.0;
@@ -1540,7 +1545,7 @@ pub const WorkbenchApp = struct {
         self.editor_gutter_w = gutter_w;
 
         // Gutter background strip
-        try win.scene.insertQuad(.{
+        try frame.scene.insertQuad(.{
             .bounds = Bounds.init(bounds.origin.x, bounds.origin.y, gutter_w, bounds.size.height),
             .content_mask = clip,
             .background = theme.bg_surface,
@@ -1570,7 +1575,7 @@ pub const WorkbenchApp = struct {
 
             // Active line highlight band
             if (is_active_line) {
-                try win.scene.insertQuad(.{
+                try frame.scene.insertQuad(.{
                     .bounds = Bounds.init(bounds.origin.x + gutter_w + 1.0, line_y, @max(0.0, bounds.size.width - gutter_w - 1.0), line_h),
                     .content_mask = code_mask,
                     .background = theme.bg_active_line,
@@ -1578,20 +1583,21 @@ pub const WorkbenchApp = struct {
             }
 
             // Line number in gutter
-            const ln_str = try win.frameAllocPrint("{d:>3}", .{line_idx + 1});
+            const ln_str = try frame.frameAllocPrint("{d:>3}", .{line_idx + 1});
             const text_y = line_y + (line_h - metrics.line_height) * 0.5;
-            _ = try win.text_system.paintLine(
-                &win.scene,
+            _ = try frame.text_system.paintLineScaled(
+                &frame.scene,
                 .{ .x = bounds.origin.x + 12.0, .y = text_y },
                 clip,
                 ln_str,
                 .mono,
                 12.0,
                 if (is_active_line) theme.accent else theme.text_muted,
+                frame.scale_factor,
             );
 
             // Shape full line once and extract all x-offsets before subsequent text calls can touch cache slots.
-            const shaped = try win.text_system.shapeLine(line_slice, .mono, font_size);
+            const shaped = try frame.text_system.shapeLineScaled(line_slice, .mono, font_size, frame.scale_factor);
             const shaped_width = shaped.width;
             const caret_x: ?f32 = if (is_active_line) blk: {
                 const caret_local = if (self.editor.head >= line_start) @min(self.editor.head - line_start, line_slice.len) else 0;
@@ -1623,7 +1629,7 @@ pub const WorkbenchApp = struct {
                 const x0 = code_x + shaped.xForByteIndex(s0);
                 const x1 = code_x + shaped.xForByteIndex(s1);
                 if (x1 > x0) {
-                    try win.scene.insertQuad(.{
+                    try frame.scene.insertQuad(.{
                         .bounds = Bounds.init(x0, line_y + 1.0, x1 - x0, line_h - 2.0),
                         .content_mask = code_mask,
                         .corner_radii = Corners.all(3),
@@ -1635,20 +1641,21 @@ pub const WorkbenchApp = struct {
             // Syntax-highlighted Zig runs painted cleanly onto the line
             const runs = tokenizeZigLine(line_slice, theme, &runs_buf);
             if (runs.len > 0) {
-                _ = try win.text_system.paintRuns(
-                    &win.scene,
+                _ = try frame.text_system.paintRunsScaled(
+                    &frame.scene,
                     .{ .x = code_x, .y = text_y },
                     code_mask,
                     runs,
                     .mono,
                     font_size,
+                    frame.scale_factor,
                 );
             }
 
             // Wavy diagnostic underlines & inline diagnostic pill for any diagnostic on this line
             for (diag_spans[0..diag_span_count]) |dspan| {
                 if (dspan.dx1 > dspan.dx0) {
-                    try win.scene.insertUnderline(.{
+                    try frame.scene.insertUnderline(.{
                         .bounds = Bounds.init(dspan.dx0, text_y + metrics.ascent + 2.0, dspan.dx1 - dspan.dx0, 4.0),
                         .content_mask = code_mask,
                         .thickness = 1.6,
@@ -1659,9 +1666,9 @@ pub const WorkbenchApp = struct {
                 // Subtle inline diagnostic annotation at end of line
                 if (dspan.message.len > 0) {
                     const msg_x = code_x + shaped_width + 18.0;
-                    const msg_sz = try win.text_system.measureText(dspan.message, .mono, 11.5);
+                    const msg_sz = frame.text_system.measureText(dspan.message, .mono, 11.5);
                     if (msg_x + 40.0 < bounds.right()) {
-                        try win.scene.insertQuad(.{
+                        try frame.scene.insertQuad(.{
                             .bounds = Bounds.init(msg_x - 6.0, line_y + 2.0, msg_sz.width + 12.0, line_h - 4.0),
                             .content_mask = code_mask,
                             .corner_radii = Corners.all(4),
@@ -1669,14 +1676,15 @@ pub const WorkbenchApp = struct {
                             .border_widths = Edges.all(1),
                             .border_color = dspan.color.withAlpha(0.35),
                         });
-                        _ = try win.text_system.paintLine(
-                            &win.scene,
+                        _ = try frame.text_system.paintLineScaled(
+                            &frame.scene,
                             .{ .x = msg_x, .y = line_y + (line_h - msg_sz.height) * 0.5 },
                             code_mask,
                             dspan.message,
                             .mono,
                             11.5,
                             dspan.color,
+                            frame.scale_factor,
                         );
                     }
                 }
@@ -1684,7 +1692,7 @@ pub const WorkbenchApp = struct {
 
             // Crisp cursor caret on active line
             if (caret_x) |cx| {
-                try win.scene.insertQuad(.{
+                try frame.scene.insertQuad(.{
                     .bounds = Bounds.init(cx, line_y + 2.0, 2.0, line_h - 4.0),
                     .content_mask = code_mask,
                     .corner_radii = Corners.all(1),
@@ -1700,8 +1708,9 @@ pub const WorkbenchApp = struct {
 
     // ---- VirtualList Row Builder (O(visible rows) out of 100,000!) ----
 
-    fn renderEventTableRow(ctx: ?*anyopaque, row_index: usize, win: *Window) anyerror!*Element {
+    fn renderEventTableRow(ctx: ?*anyopaque, row_index: usize, frame: *FrameContext) anyerror!*Element {
         const self: *WorkbenchApp = @ptrCast(@alignCast(ctx orelse return error.InvalidContext));
+        const u = element_mod.ui(frame);
         const theme = Theme.forKind(self.theme_kind);
 
         const subsystems = [_][]const u8{
@@ -1720,7 +1729,7 @@ pub const WorkbenchApp = struct {
             "Analytic scanline glyph tile cached in R8 shelf atlas",
             "VirtualList materialized visible viewport window (O(visible))",
             "Committed XRGB8888 memfd frame via wl_surface.damage + commit",
-            "Observed entity change notified Window.dirty cleanly",
+            "Observed entity change notified all registered App windows cleanly",
             "Computed rounded-box Gaussian erf shadow inside ContentMask clip",
             "Keymap resolved contextual focus ancestry chain in 0 allocs",
         };
@@ -1738,12 +1747,12 @@ pub const WorkbenchApp = struct {
         const secs = (total_ms / 1_000) % 60;
         const ms = total_ms % 1_000;
 
-        const row_num_str = try win.frameAllocPrint("#{d:0>6}", .{row_index + 1});
-        const ts_str = try win.frameAllocPrint("00:{d:0>2}:{d:0>2}.{d:0>3}", .{ mins, secs, ms });
+        const row_num_str = try u.frameAllocPrint("#{d:0>6}", .{row_index + 1});
+        const ts_str = try u.frameAllocPrint("00:{d:0>2}:{d:0>2}.{d:0>3}", .{ mins, secs, ms });
 
         const row_bg = if ((row_index & 1) == 0) theme.bg_app else theme.bg_row_alt;
 
-        var row = (try win.div())
+        var row = (try u.div())
             .flexRow()
             .wFull()
             .h(EVENT_ROW_HEIGHT)
@@ -1753,23 +1762,23 @@ pub const WorkbenchApp = struct {
             .bg(row_bg)
             .hoverBg(theme.bg_hover);
 
-        _ = row.child((try win.text(row_num_str, .mono, 11.5, theme.text_muted)).w(68).shrink0());
-        _ = row.child((try win.text(ts_str, .mono, 11.5, theme.text_secondary)).w(98).shrink0());
+        _ = row.child((try u.text(row_num_str, .mono, 11.5, theme.text_muted)).w(68).shrink0());
+        _ = row.child((try u.text(ts_str, .mono, 11.5, theme.text_secondary)).w(98).shrink0());
 
-        var pill_wrap = (try win.div()).w(62).shrink0().flexRow().itemsCenter();
-        var pill = (try win.div())
+        var pill_wrap = (try u.div()).w(62).shrink0().flexRow().itemsCenter();
+        var pill = (try u.div())
             .px(6)
             .h(17)
             .itemsCenter()
             .justifyCenter()
             .rounded(4)
             .bg(sev_bg);
-        _ = pill.child(try win.text(sev_label, .mono_bold, 10.0, sev_fg));
+        _ = pill.child(try u.text(sev_label, .mono_bold, 10.0, sev_fg));
         _ = pill_wrap.child(pill);
         _ = row.child(pill_wrap);
 
-        _ = row.child((try win.text(subsys, .mono, 11.5, theme.cyan)).w(118).shrink0());
-        _ = row.child((try win.text(msg, .sans, 12.0, theme.text_primary)).grow());
+        _ = row.child((try u.text(subsys, .mono, 11.5, theme.cyan)).w(118).shrink0());
+        _ = row.child((try u.text(msg, .sans, 12.0, theme.text_primary)).grow());
 
         return row.intoElement();
     }
@@ -2001,19 +2010,19 @@ fn runScreenshot(
     var counting = CountingAllocator.init(gpa);
     const alloc = counting.allocator();
 
-    var ts = try TextSystem.init(alloc);
-    defer ts.deinit();
-    ts.loadDefaultSystemFonts(io);
+    var zgpui_app = try App.init(alloc);
+    defer zgpui_app.deinit();
+    zgpui_app.loadDefaultSystemFonts(io);
 
     var soft = try SoftGpu.init(alloc, opts.width, opts.height);
     defer soft.deinit();
 
     var win = try Window.init(
         alloc,
+        &zgpui_app,
         .{ .width = @floatFromInt(opts.width), .height = @floatFromInt(opts.height) },
         1.0,
         soft.gpu(),
-        &ts,
     );
     defer win.deinit();
 
@@ -2045,8 +2054,8 @@ fn runScreenshot(
 
     const steady_allocs = counting.alloc_count;
     const elapsed_ms = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1_000_000.0;
-    const st = win.scene.stats();
-    const vl = win.last_virtual_list_stats;
+    const st = win.sceneConst().stats();
+    const vl = win.lastVirtualListStats();
 
     try soft.writePng(io, png_path);
 
@@ -2080,19 +2089,19 @@ fn runRecordDemo(
     opts: CliOptions,
     out: *std.Io.Writer,
 ) !void {
-    var ts = try TextSystem.init(gpa);
-    defer ts.deinit();
-    ts.loadDefaultSystemFonts(io);
+    var zgpui_app = try App.init(gpa);
+    defer zgpui_app.deinit();
+    zgpui_app.loadDefaultSystemFonts(io);
 
     var soft = try SoftGpu.init(gpa, opts.width, opts.height);
     defer soft.deinit();
 
     var win = try Window.init(
         gpa,
+        &zgpui_app,
         .{ .width = @floatFromInt(opts.width), .height = @floatFromInt(opts.height) },
         1.0,
         soft.gpu(),
-        &ts,
     );
     defer win.deinit();
 
@@ -2203,19 +2212,19 @@ fn runHeadlessSummary(
     opts: CliOptions,
     out: *std.Io.Writer,
 ) !void {
-    var ts = try TextSystem.init(gpa);
-    defer ts.deinit();
-    ts.loadDefaultSystemFonts(io);
+    var zgpui_app = try App.init(gpa);
+    defer zgpui_app.deinit();
+    zgpui_app.loadDefaultSystemFonts(io);
 
     var soft = try SoftGpu.init(gpa, opts.width, opts.height);
     defer soft.deinit();
 
     var win = try Window.init(
         gpa,
+        &zgpui_app,
         .{ .width = @floatFromInt(opts.width), .height = @floatFromInt(opts.height) },
         1.0,
         soft.gpu(),
-        &ts,
     );
     defer win.deinit();
 
@@ -2224,7 +2233,7 @@ fn runHeadlessSummary(
     try app.attachToWindow(&win);
 
     try win.renderFrame(&app, WorkbenchApp.buildRoot);
-    const st = win.scene.stats();
+    const st = win.sceneConst().stats();
 
     try out.print(
         "zgpui Workbench — rendered headless test frame ({d} primitives, {d} batches).\n" ++
@@ -2237,19 +2246,19 @@ fn runHeadlessSummary(
 }
 
 fn runWaylandLive(gpa: std.mem.Allocator, io: std.Io, opts: CliOptions) !void {
-    var ts = try TextSystem.init(gpa);
-    defer ts.deinit();
-    ts.loadDefaultSystemFonts(io);
+    var zgpui_app = try App.init(gpa);
+    defer zgpui_app.deinit();
+    zgpui_app.loadDefaultSystemFonts(io);
 
     var soft = try SoftGpu.init(gpa, opts.width, opts.height);
     defer soft.deinit();
 
     var win = try Window.init(
         gpa,
+        &zgpui_app,
         .{ .width = @floatFromInt(opts.width), .height = @floatFromInt(opts.height) },
         1.0,
         soft.gpu(),
-        &ts,
     );
     defer win.deinit();
 
@@ -2292,9 +2301,9 @@ fn runWaylandLive(gpa: std.mem.Allocator, io: std.Io, opts: CliOptions) !void {
 fn runWindowsLive(gpa: std.mem.Allocator, io: std.Io, opts: CliOptions) !void {
     if (comptime builtin.os.tag != .windows) return;
 
-    var ts = try TextSystem.init(gpa);
-    defer ts.deinit();
-    ts.loadDefaultSystemFonts(io);
+    var zgpui_app = try App.init(gpa);
+    defer zgpui_app.deinit();
+    zgpui_app.loadDefaultSystemFonts(io);
 
     var app = try WorkbenchApp.init(gpa, opts.theme, opts.palette);
     defer app.deinit();
@@ -2302,10 +2311,10 @@ fn runWindowsLive(gpa: std.mem.Allocator, io: std.Io, opts: CliOptions) !void {
     var null_gpu = zgpui.NullGpu.init(opts.width, opts.height);
     var win = try Window.init(
         gpa,
+        &zgpui_app,
         .{ .width = @floatFromInt(opts.width), .height = @floatFromInt(opts.height) },
         1.0,
         null_gpu.gpu(),
-        &ts,
     );
     defer win.deinit();
     try app.attachToWindow(&win);
@@ -2315,12 +2324,22 @@ fn runWindowsLive(gpa: std.mem.Allocator, io: std.Io, opts: CliOptions) !void {
         win: *Window,
         io: std.Io,
 
-        fn callback(raw_ctx: *anyopaque, backend_gpu: gpu_mod.Gpu, event_opt: ?InputEvent) anyerror!bool {
+        fn chromeHitTest(raw_ctx: *anyopaque, logical_pos: Point) ChromeHit {
+            const c: *@This() = @ptrCast(@alignCast(raw_ctx));
+            return c.win.hitTestChrome(logical_pos);
+        }
+
+        fn callback(
+            raw_ctx: *anyopaque,
+            backend_gpu: gpu_mod.Gpu,
+            win_handle: WindowHandle,
+            event_opt: ?InputEvent,
+        ) anyerror!bool {
             const c: *@This() = @ptrCast(@alignCast(raw_ctx));
             c.win.setGpu(backend_gpu);
+            c.win.setWindowHandle(win_handle);
             if (event_opt) |ev| {
                 _ = try c.win.dispatchInput(ev);
-                d3d11_mod.setCursorStyle(c.win.currentCursorStyle());
                 return c.win.isDirty();
             }
             const t0 = std.Io.Clock.awake.now(c.io);
@@ -2328,7 +2347,6 @@ fn runWindowsLive(gpa: std.mem.Allocator, io: std.Io, opts: CliOptions) !void {
             const t1 = std.Io.Clock.awake.now(c.io);
             const frame_us: u64 = @intCast(@divTrunc(@max(1, t0.durationTo(t1).nanoseconds), 1_000));
             c.app.snapshotTelemetry(c.win, frame_us);
-            d3d11_mod.setCursorStyle(c.win.currentCursorStyle());
             return false;
         }
     };
@@ -2341,6 +2359,7 @@ fn runWindowsLive(gpa: std.mem.Allocator, io: std.Io, opts: CliOptions) !void {
             .width = opts.width,
             .height = opts.height,
             .dark_titlebar = (opts.theme == .dark),
+            .chrome_hit_test = WinCtx.chromeHitTest,
         },
         &ctx,
         WinCtx.callback,

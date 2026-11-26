@@ -3,10 +3,13 @@ const types = @import("types.zig");
 const scene_mod = @import("scene.zig");
 const layout_mod = @import("layout.zig");
 const text_mod = @import("text.zig");
-const window_mod = @import("window.zig");
+const frame_mod = @import("frame.zig");
+
+const Self = @This();
 
 pub const Bounds = types.Bounds;
 pub const BoxShadow = types.BoxShadow;
+pub const ChromeHit = types.ChromeHit;
 pub const Corners = types.Corners;
 pub const CursorStyle = types.CursorStyle;
 pub const Edges = types.Edges;
@@ -28,22 +31,23 @@ pub const AtlasTile = types.AtlasTile;
 pub const ContentMask = scene_mod.ContentMask;
 pub const Style = layout_mod.Style;
 pub const TextRun = text_mod.TextRun;
-pub const Window = window_mod.Window;
-pub const ClickEvent = window_mod.ClickEvent;
-pub const HoverEvent = window_mod.HoverEvent;
-pub const ScrollEvent = window_mod.ScrollEvent;
-pub const ClickHandler = window_mod.ClickHandler;
-pub const MouseDownHandler = window_mod.MouseDownHandler;
-pub const HoverHandler = window_mod.HoverHandler;
-pub const ScrollHandler = window_mod.ScrollHandler;
-pub const VirtualListStats = window_mod.VirtualListStats;
+
+pub const FrameContext = frame_mod.FrameContext;
+pub const ClickEvent = frame_mod.ClickEvent;
+pub const HoverEvent = frame_mod.HoverEvent;
+pub const ScrollEvent = frame_mod.ScrollEvent;
+pub const ClickHandler = frame_mod.ClickHandler;
+pub const MouseDownHandler = frame_mod.MouseDownHandler;
+pub const HoverHandler = frame_mod.HoverHandler;
+pub const ScrollHandler = frame_mod.ScrollHandler;
+pub const VirtualListStats = frame_mod.VirtualListStats;
 
 /// Row builder callback for `VirtualList`: invoked ONLY for visible rows + overscan.
-pub const RenderItemFn = *const fn (ctx: ?*anyopaque, row_index: usize, window: *Window) anyerror!*Element;
+pub const RenderItemFn = *const fn (ctx: ?*anyopaque, row_index: usize, frame: *FrameContext) anyerror!*Element;
 
 /// Custom element callbacks for embedding specialized canvases (e.g. code editor, vector paths).
-pub const CustomPrepaintFn = *const fn (ctx: ?*anyopaque, bounds: Bounds, mask: ContentMask, window: *Window) anyerror!void;
-pub const CustomPaintFn = *const fn (ctx: ?*anyopaque, bounds: Bounds, mask: ContentMask, window: *Window) anyerror!void;
+pub const CustomPrepaintFn = *const fn (ctx: ?*anyopaque, bounds: Bounds, mask: ContentMask, frame: *FrameContext) anyerror!void;
+pub const CustomPaintFn = *const fn (ctx: ?*anyopaque, bounds: Bounds, mask: ContentMask, frame: *FrameContext) anyerror!void;
 
 pub const OverlayAnchor = union(enum) {
     center,
@@ -66,6 +70,7 @@ pub const DivData = struct {
     focus_border_color: ?Rgba = null,
     cursor: CursorStyle = .arrow,
     opaque_hit: bool = false,
+    chrome_hit: ChromeHit = .client,
     scroll_id: ?u64 = null,
 
     on_click_ctx: ?*anyopaque = null,
@@ -603,6 +608,20 @@ pub const Div = struct {
         return self;
     }
 
+    /// Mark this container as a native OS window drag region (`ChromeHit.caption`).
+    /// Any empty or non-interactive area inside this `Div` drags the OS window natively,
+    /// while interactive children (tabs, buttons, controls) automatically return `.client`.
+    pub fn windowDragRegion(self: Div) Div {
+        self.data().chrome_hit = .caption;
+        return self;
+    }
+
+    /// Assign an explicit OS window chrome hit-test classification to this container.
+    pub fn chromeHit(self: Div, hit: ChromeHit) Div {
+        self.data().chrome_hit = hit;
+        return self;
+    }
+
     pub fn onClick(self: Div, ctx: ?*anyopaque, handler: ClickHandler) Div {
         const d = self.data();
         d.on_click_ctx = ctx;
@@ -1034,51 +1053,105 @@ pub fn custom(
     return .{ .el = el };
 }
 
+/// Lightweight zero-overhead builder helper bound to a `*FrameContext`'s per-frame arena.
+/// Ideal inside `*FrameContext` callbacks (e.g. `VirtualList`'s `RenderItemFn`).
+pub const Ui = struct {
+    frame: *FrameContext,
+
+    pub fn frameAllocator(self: Ui) std.mem.Allocator {
+        return self.frame.frameAllocator();
+    }
+
+    pub fn frameAllocPrint(self: Ui, comptime fmt: []const u8, args: anytype) ![]const u8 {
+        return self.frame.frameAllocPrint(fmt, args);
+    }
+
+    pub fn div(self: Ui) !Div {
+        return Self.div(self.frame.frameAllocator());
+    }
+
+    pub fn text(self: Ui, str: []const u8, font_id: FontId, font_size: f32, color: Rgba) !TextElement {
+        return Self.text(self.frame.frameAllocator(), str, font_id, font_size, color);
+    }
+
+    pub fn textRuns(self: Ui, runs: []const TextRun, font_id: FontId, font_size: f32) !TextElement {
+        return Self.textRuns(self.frame.frameAllocator(), runs, font_id, font_size);
+    }
+
+    pub fn virtualList(
+        self: Ui,
+        scroll_id: u64,
+        item_count: usize,
+        item_height: f32,
+        ctx: ?*anyopaque,
+        render_item: RenderItemFn,
+    ) !VirtualList {
+        return Self.virtualList(self.frame.frameAllocator(), scroll_id, item_count, item_height, ctx, render_item);
+    }
+
+    pub fn overlay(self: Ui) !AnchoredOverlay {
+        return Self.overlay(self.frame.frameAllocator());
+    }
+
+    pub fn icon(self: Ui, tile: AtlasTile, width: f32, height: f32) !IconElement {
+        return Self.icon(self.frame.frameAllocator(), tile, width, height);
+    }
+
+    pub fn custom(self: Ui, style: Style, ctx: ?*anyopaque, paint_fn: CustomPaintFn) !CustomElement {
+        return Self.custom(self.frame.frameAllocator(), style, ctx, paint_fn);
+    }
+};
+
+pub fn ui(frame: *FrameContext) Ui {
+    return .{ .frame = frame };
+}
+
 // ============================================================================
 // 3-Phase GPUI Element Pipeline: layout -> prepaint -> paint
 // ============================================================================
 
-/// Phase 1: Register element subtree in `window.layout_tree` (VirtualList adds only 1 container node).
-pub fn layoutElement(el: *Element, window: *Window) anyerror!layout_mod.NodeId {
+/// Phase 1: Register element subtree in `frame.layout_tree` (VirtualList adds only 1 container node).
+/// Pure-metric `measureText` performs 0 atlas mutations and 0 heap allocations.
+pub fn layoutElement(el: *Element, frame: *FrameContext) anyerror!layout_mod.NodeId {
     switch (el.kind) {
         .div => |*d| {
-            const node_id = try window.layout_tree.addContainer(d.style);
+            const node_id = try frame.layout_tree.addContainer(d.style);
             el.layout_id = node_id;
             var child_opt = d.first_child;
             while (child_opt) |c| : (child_opt = c.next_sibling) {
-                const child_node = try layoutElement(c, window);
-                try window.layout_tree.appendChild(node_id, child_node);
+                const child_node = try layoutElement(c, frame);
+                try frame.layout_tree.appendChild(node_id, child_node);
             }
             return node_id;
         },
         .text => |*t| {
             const measured: Size = if (t.runs.len > 0) blk: {
                 var total_w: f32 = 0.0;
-                const metrics = window.text_system.lineMetrics(t.font_id, t.font_size);
+                const metrics = frame.text_system.lineMetrics(t.font_id, t.font_size);
                 var max_h: f32 = metrics.line_height;
                 for (t.runs) |run| {
                     const fid = run.font_id orelse t.font_id;
-                    const s = try window.text_system.measureText(run.text, fid, t.font_size);
+                    const s = frame.text_system.measureText(run.text, fid, t.font_size);
                     total_w += s.width;
                     max_h = @max(max_h, s.height);
                 }
                 break :blk .{ .width = total_w, .height = max_h };
-            } else try window.text_system.measureText(t.text, t.font_id, t.font_size);
+            } else frame.text_system.measureText(t.text, t.font_id, t.font_size);
 
             t.measured_size = measured;
-            const node_id = try window.layout_tree.addLeaf(t.style, measured);
+            const node_id = try frame.layout_tree.addLeaf(t.style, measured);
             el.layout_id = node_id;
             return node_id;
         },
         .virtual_list => |*vl| {
             // Only 1 layout node regardless of whether item_count is 10 or 1,000,000!
-            const node_id = try window.layout_tree.addContainer(vl.style);
+            const node_id = try frame.layout_tree.addContainer(vl.style);
             el.layout_id = node_id;
             return node_id;
         },
         .overlay => {
             // Zero-impact absolute placeholder; real modal layout occurs in deferred overlay prepaint.
-            const node_id = try window.layout_tree.addContainer(.{
+            const node_id = try frame.layout_tree.addContainer(.{
                 .position = .absolute,
                 .width = .{ .px = 0 },
                 .height = .{ .px = 0 },
@@ -1087,12 +1160,12 @@ pub fn layoutElement(el: *Element, window: *Window) anyerror!layout_mod.NodeId {
             return node_id;
         },
         .icon => |*ic| {
-            const node_id = try window.layout_tree.addContainer(ic.style);
+            const node_id = try frame.layout_tree.addContainer(ic.style);
             el.layout_id = node_id;
             return node_id;
         },
         .custom => |*cu| {
-            const node_id = try window.layout_tree.addNode(cu.style, cu.measure);
+            const node_id = try frame.layout_tree.addNode(cu.style, cu.measure);
             el.layout_id = node_id;
             return node_id;
         },
@@ -1106,15 +1179,25 @@ fn translateBounds(b: Bounds, delta: Point) Bounds {
     };
 }
 
+fn prepaintOverlayErased(ptr: *anyopaque, frame: *FrameContext) anyerror!void {
+    const el: *Element = @ptrCast(@alignCast(ptr));
+    try prepaintOverlayDeferred(el, frame, frame.viewportMask());
+}
+
+fn paintOverlayErased(ptr: *anyopaque, frame: *FrameContext) anyerror!void {
+    const el: *Element = @ptrCast(@alignCast(ptr));
+    try paintOverlayDeferred(el, frame, frame.viewportMask());
+}
+
 /// Phase 2: Resolve final scrolled bounds, materialize visible VirtualList rows, and register hitboxes.
 pub fn prepaintElement(
     el: *Element,
-    window: *Window,
+    frame: *FrameContext,
     mask: ContentMask,
     scroll_translate: Point,
     z_index: i32,
 ) anyerror!void {
-    const computed = window.layout_tree.layout(el.layout_id);
+    const computed = frame.layout_tree.layout(el.layout_id);
     el.bounds = translateBounds(computed.bounds, scroll_translate);
     el.content_bounds = translateBounds(computed.content_bounds, scroll_translate);
 
@@ -1132,17 +1215,19 @@ pub fn prepaintElement(
                 (d.on_scroll != null) or
                 (d.focus_id != .none) or
                 d.opaque_hit or
+                (d.chrome_hit != .client) or
                 is_scrollable or
                 (d.hover_background != null) or
                 (d.element_id != 0);
 
             if (interactive) {
-                el.hitbox_id = try window.registerHitbox(.{
+                el.hitbox_id = try frame.registerHitbox(.{
                     .element_id = d.element_id,
                     .bounds = el.bounds,
                     .clip_bounds = mask.bounds,
                     .z_index = z_index,
                     .opaque_hit = d.opaque_hit,
+                    .chrome_hit = d.chrome_hit,
                     .cursor = d.cursor,
                     .focus_id = d.focus_id,
                     .on_click_ctx = d.on_click_ctx,
@@ -1169,7 +1254,7 @@ pub fn prepaintElement(
             if (is_scrollable) {
                 const max_x = @max(0.0, computed.content_size.width - el.content_bounds.size.width);
                 const max_y = @max(0.0, computed.content_size.height - el.content_bounds.size.height);
-                const raw_off = window.scrollOffset(eff_scroll_id);
+                const raw_off = frame.scrollOffset(eff_scroll_id);
                 const clamped_x = std.math.clamp(types.sanitizeNonNeg(raw_off.x), 0.0, max_x);
                 const clamped_y = std.math.clamp(types.sanitizeNonNeg(raw_off.y), 0.0, max_y);
                 child_translate = child_translate.sub(.{ .x = clamped_x, .y = clamped_y });
@@ -1177,7 +1262,7 @@ pub fn prepaintElement(
 
             var child_opt = d.first_child;
             while (child_opt) |c| : (child_opt = c.next_sibling) {
-                try prepaintElement(c, window, child_mask, child_translate, z_index);
+                try prepaintElement(c, frame, child_mask, child_translate, z_index);
             }
         },
 
@@ -1193,10 +1278,10 @@ pub fn prepaintElement(
             const view_h = el.content_bounds.size.height;
             const max_scroll_y = @max(0.0, total_h - view_h);
 
-            const raw_scroll_y = vl.explicit_scroll_y orelse window.scrollOffset(vl.scroll_id).y;
+            const raw_scroll_y = vl.explicit_scroll_y orelse frame.scrollOffset(vl.scroll_id).y;
             const scroll_y = std.math.clamp(types.sanitizeNonNeg(raw_scroll_y), 0.0, max_scroll_y);
 
-            el.hitbox_id = try window.registerHitbox(.{
+            el.hitbox_id = try frame.registerHitbox(.{
                 .element_id = 0,
                 .bounds = el.bounds,
                 .clip_bounds = mask.bounds,
@@ -1217,7 +1302,7 @@ pub fn prepaintElement(
                     .scroll_offset_y = scroll_y,
                     .total_content_height = total_h,
                 };
-                window.last_virtual_list_stats = vl.stats;
+                frame.last_virtual_list_stats = vl.stats;
                 return;
             }
 
@@ -1243,18 +1328,18 @@ pub fn prepaintElement(
 
             var row_idx = start_idx;
             while (row_idx < end_idx) : (row_idx += 1) {
-                const row_el = try vl.render_item(vl.render_ctx, row_idx, window);
+                const row_el = try vl.render_item(vl.render_ctx, row_idx, frame);
                 row_el.next_sibling = null;
 
-                const row_node = try layoutElement(row_el, window);
+                const row_node = try layoutElement(row_el, frame);
                 const row_y = el.content_bounds.origin.y + (@as(f32, @floatFromInt(row_idx)) * safe_row_h - scroll_y);
-                window.layout_tree.computeAt(
+                frame.layout_tree.computeAt(
                     row_node,
                     .{ .x = el.content_bounds.origin.x, .y = row_y },
                     .{ .width = el.content_bounds.size.width, .height = safe_row_h },
                 );
 
-                try prepaintElement(row_el, window, child_mask, Point.zero, z_index);
+                try prepaintElement(row_el, frame, child_mask, Point.zero, z_index);
 
                 if (vl.last_visible_el) |last| {
                     last.next_sibling = row_el;
@@ -1273,41 +1358,46 @@ pub fn prepaintElement(
                 .scroll_offset_y = scroll_y,
                 .total_content_height = total_h,
             };
-            window.last_virtual_list_stats = vl.stats;
+            frame.last_virtual_list_stats = vl.stats;
         },
 
         .overlay => |*ov| {
             // Defer prepaint & paint so overlays always float above all normal panes & clips.
-            if (window.deferred_overlays.items.len >= window_mod.MAX_DEFERRED_OVERLAYS) return;
+            if (frame.deferred_overlays.items.len >= frame_mod.MAX_DEFERRED_OVERLAYS) return;
             if (!ov.z_index_set and z_index > ov.z_index) {
                 ov.z_index = z_index;
             }
-            ov.deferred_seq = window.next_overlay_seq;
-            window.next_overlay_seq +|= 1;
-            try window.deferred_overlays.append(window.allocator, el);
+            if (try frame.pushDeferredOverlay(.{
+                .ptr = el,
+                .z_index = ov.z_index,
+                .prepaint_fn = prepaintOverlayErased,
+                .paint_fn = paintOverlayErased,
+            })) |seq| {
+                ov.deferred_seq = seq;
+            }
         },
 
         .icon => {},
 
         .custom => |*cu| {
             if (cu.prepaint_fn) |pf| {
-                try pf(cu.ctx, el.bounds, mask, window);
+                try pf(cu.ctx, el.bounds, mask, frame);
             }
         },
     }
 }
 
 /// Prepaint a deferred floating `AnchoredOverlay` against the full viewport.
-pub fn prepaintOverlayDeferred(el: *Element, window: *Window, vp_mask: ContentMask) anyerror!void {
+pub fn prepaintOverlayDeferred(el: *Element, frame: *FrameContext, vp_mask: ContentMask) anyerror!void {
     const ov = &el.kind.overlay;
-    ov.prepaint_order = window.next_hitbox_order;
+    ov.prepaint_order = frame.next_hitbox_order;
     el.bounds = vp_mask.bounds;
     el.content_bounds = vp_mask.bounds;
 
     // Backdrop, card shield, and modal content all share `ov.z_index` and stack strictly
     // by monotonic painter `order`, eliminating z-band collisions between stacked overlays
     // (e.g. z=100 vs z=101) and preventing integer overflow on `zIndex(maxInt(i32))`.
-    el.hitbox_id = try window.registerHitbox(.{
+    el.hitbox_id = try frame.registerHitbox(.{
         .bounds = vp_mask.bounds,
         .clip_bounds = vp_mask.bounds,
         .z_index = ov.z_index,
@@ -1317,9 +1407,9 @@ pub fn prepaintOverlayDeferred(el: *Element, window: *Window, vp_mask: ContentMa
     });
 
     if (ov.content) |content| {
-        const content_node = try layoutElement(content, window);
+        const content_node = try layoutElement(content, frame);
         const vp = vp_mask.bounds.size;
-        const measured = window.layout_tree.measureSubtree(content_node, vp.width, vp.height);
+        const measured = frame.layout_tree.measureSubtree(content_node, vp.width, vp.height);
         const w = @min(vp.width, @max(measured.width, 0.0));
         const h = @min(vp.height, @max(measured.height, 0.0));
 
@@ -1344,23 +1434,23 @@ pub fn prepaintOverlayDeferred(el: *Element, window: *Window, vp_mask: ContentMa
             else => .{ .width = w, .height = h },
         };
 
-        window.layout_tree.computeAt(content_node, origin, final_size);
+        frame.layout_tree.computeAt(content_node, origin, final_size);
         ov.resolved_content_bounds = Bounds.init(origin.x, origin.y, final_size.width, final_size.height);
 
         // Register an opaque hit shield beneath the modal card so clicks on card padding don't trigger backdrop dismiss.
-        _ = try window.registerHitbox(.{
+        _ = try frame.registerHitbox(.{
             .bounds = ov.resolved_content_bounds,
             .clip_bounds = vp_mask.bounds,
             .z_index = ov.z_index,
             .opaque_hit = true,
         });
 
-        try prepaintElement(content, window, vp_mask, Point.zero, ov.z_index);
+        try prepaintElement(content, frame, vp_mask, Point.zero, ov.z_index);
     }
 }
 
 /// Phase 3: Emit flat 6-primitive GPU scene commands in strict painter order.
-pub fn paintElement(el: *Element, window: *Window, mask: ContentMask) anyerror!void {
+pub fn paintElement(el: *Element, frame: *FrameContext, mask: ContentMask) anyerror!void {
     if (mask.bounds.isEmpty()) return;
 
     switch (el.kind) {
@@ -1379,7 +1469,7 @@ pub fn paintElement(el: *Element, window: *Window, mask: ContentMask) anyerror!v
                     dilated.size.width,
                     dilated.size.height,
                 );
-                try window.scene.insertShadow(.{
+                try frame.scene.insertShadow(.{
                     .bounds = sh_bounds,
                     .content_mask = mask,
                     .corner_radii = d.corner_radii,
@@ -1389,19 +1479,19 @@ pub fn paintElement(el: *Element, window: *Window, mask: ContentMask) anyerror!v
             }
 
             const hovered = (d.hover_background != null) and
-                (el.hitbox_id != .none and window.isHitboxHovered(el.hitbox_id));
+                (el.hitbox_id != .none and frame.isHitboxHovered(el.hitbox_id));
             const bg_color = if (hovered and d.hover_background != null)
                 d.hover_background.?
             else
                 d.background;
 
-            const border_col = if (d.focus_id != .none and d.focus_border_color != null and window.isFocused(d.focus_id))
+            const border_col = if (d.focus_id != .none and d.focus_border_color != null and frame.isFocused(d.focus_id))
                 d.focus_border_color.?
             else
                 d.border_color;
 
             if (bg_color.isVisible() or border_col.isVisible()) {
-                try window.scene.insertQuad(.{
+                try frame.scene.insertQuad(.{
                     .bounds = el.bounds,
                     .content_mask = mask,
                     .corner_radii = d.corner_radii,
@@ -1421,7 +1511,7 @@ pub fn paintElement(el: *Element, window: *Window, mask: ContentMask) anyerror!v
             if (!child_mask.bounds.isEmpty()) {
                 var child_opt = d.first_child;
                 while (child_opt) |c| : (child_opt = c.next_sibling) {
-                    try paintElement(c, window, child_mask);
+                    try paintElement(c, frame, child_mask);
                 }
             }
         },
@@ -1429,28 +1519,30 @@ pub fn paintElement(el: *Element, window: *Window, mask: ContentMask) anyerror!v
         .text => |*t| {
             if (el.bounds.isEmpty()) return;
             if (t.runs.len > 0) {
-                _ = try window.text_system.paintRuns(
-                    &window.scene,
+                _ = try frame.text_system.paintRunsScaled(
+                    &frame.scene,
                     el.bounds.origin,
                     mask,
                     t.runs,
                     t.font_id,
                     t.font_size,
+                    frame.scale_factor,
                 );
             } else if (t.text.len > 0) {
-                const painted = try window.text_system.paintLine(
-                    &window.scene,
+                const painted = try frame.text_system.paintLineScaled(
+                    &frame.scene,
                     el.bounds.origin,
                     mask,
                     t.text,
                     t.font_id,
                     t.font_size,
                     t.color,
+                    frame.scale_factor,
                 );
                 if (t.underline or t.wavy_underline) {
                     const ul_h: f32 = if (t.wavy_underline) @max(3.0, t.underline_thickness * 2.0) else @max(1.0, t.underline_thickness);
                     const ul_y = el.bounds.origin.y + @max(0.0, painted.height - ul_h);
-                    try window.scene.insertUnderline(.{
+                    try frame.scene.insertUnderline(.{
                         .bounds = Bounds.init(el.bounds.origin.x, ul_y, painted.width, ul_h),
                         .content_mask = mask,
                         .thickness = t.underline_thickness,
@@ -1463,7 +1555,7 @@ pub fn paintElement(el: *Element, window: *Window, mask: ContentMask) anyerror!v
 
         .virtual_list => |*vl| {
             if (vl.background.isVisible() or vl.border_color.isVisible()) {
-                try window.scene.insertQuad(.{
+                try frame.scene.insertQuad(.{
                     .bounds = el.bounds,
                     .content_mask = mask,
                     .corner_radii = vl.corner_radii,
@@ -1477,7 +1569,7 @@ pub fn paintElement(el: *Element, window: *Window, mask: ContentMask) anyerror!v
             if (!child_mask.bounds.isEmpty()) {
                 var row_opt = vl.first_visible_el;
                 while (row_opt) |row_el| : (row_opt = row_el.next_sibling) {
-                    try paintElement(row_el, window, child_mask);
+                    try paintElement(row_el, frame, child_mask);
                 }
             }
         },
@@ -1488,7 +1580,7 @@ pub fn paintElement(el: *Element, window: *Window, mask: ContentMask) anyerror!v
 
         .icon => |*ic| {
             if (el.bounds.isEmpty()) return;
-            try window.scene.insertPolychromeSprite(.{
+            try frame.scene.insertPolychromeSprite(.{
                 .bounds = el.bounds,
                 .content_mask = mask,
                 .tile = ic.tile,
@@ -1499,39 +1591,48 @@ pub fn paintElement(el: *Element, window: *Window, mask: ContentMask) anyerror!v
 
         .custom => |*cu| {
             if (el.bounds.isEmpty()) return;
-            try cu.paint_fn(cu.ctx, el.bounds, mask, window);
+            try cu.paint_fn(cu.ctx, el.bounds, mask, frame);
         },
     }
 }
 
 /// Paint a deferred floating `AnchoredOverlay` on top of the entire window scene.
-pub fn paintOverlayDeferred(el: *Element, window: *Window, vp_mask: ContentMask) anyerror!void {
+pub fn paintOverlayDeferred(el: *Element, frame: *FrameContext, vp_mask: ContentMask) anyerror!void {
     const ov = &el.kind.overlay;
     if (ov.backdrop_color.isVisible()) {
-        try window.scene.insertQuad(.{
+        try frame.scene.insertQuad(.{
             .bounds = vp_mask.bounds,
             .content_mask = vp_mask,
             .background = ov.backdrop_color,
         });
     }
     if (ov.content) |content| {
-        try paintElement(content, window, vp_mask);
+        try paintElement(content, frame, vp_mask);
     }
 }
 
-test "element builders emit quads, shadows, sprites, text runs, underlines, and custom paths" {
-    const gpu_mod = @import("gpu.zig");
-
-    var ng = gpu_mod.NullGpu.init(640, 480);
+test "element builders emit all 6 primitives and chrome drag regions purely via FrameContext" {
+    var entities = frame_mod.EntityStore.init(std.testing.allocator);
+    defer entities.deinit();
+    var focus = frame_mod.FocusTree.init(std.testing.allocator);
+    defer focus.deinit();
     var ts = try text_mod.TextSystem.init(std.testing.allocator);
     defer ts.deinit();
 
-    var win = try Window.init(std.testing.allocator, .{ .width = 640, .height = 480 }, 1.0, ng.gpu(), &ts);
-    defer win.deinit();
+    var frame = try FrameContext.init(
+        std.testing.allocator,
+        .{ .width = 640, .height = 480 },
+        1.0,
+        &entities,
+        &focus,
+        &ts,
+    );
+    defer frame.deinit();
 
     const CustomCtx = struct {
         painted: bool = false,
-        fn paint(raw: ?*anyopaque, b: Bounds, mask: ContentMask, w: *Window) !void {
+        fn onBtnClick(_: ?*anyopaque, _: ClickEvent, _: *FrameContext) void {}
+        fn paint(raw: ?*anyopaque, b: Bounds, mask: ContentMask, f: *FrameContext) !void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.painted = true;
             const verts = [_]scene_mod.PathVertex{
@@ -1539,53 +1640,89 @@ test "element builders emit quads, shadows, sprites, text runs, underlines, and 
                 .{ .x = b.right(), .y = b.origin.y },
                 .{ .x = b.origin.x, .y = b.bottom() },
             };
-            try w.scene.insertPath(b, mask, Rgba.fromHex(0x98C379), &verts);
-        }
-    };
-
-    const Builder = struct {
-        custom_ctx: *CustomCtx,
-        tile: AtlasTile,
-        fn build(self: @This(), w: *Window) !Div {
-            const runs = [_]TextRun{
-                .{ .text = "fn ", .color = Rgba.fromHex(0xC678DD) },
-                .{ .text = "main", .color = Rgba.fromHex(0x61AFEF), .wavy_underline = true, .underline_color = Rgba.fromHex(0xE06C75) },
-            };
-            const card = (try w.div())
-                .w(280)
-                .h(120)
-                .p(12)
-                .bg(Rgba.fromHex(0x1B2028))
-                .rounded(8)
-                .shadow(.{})
-                .child(try w.text("Palette", .sans_bold, 14, Rgba.white));
-
-            return (try w.div())
-                .flexCol()
-                .wFull()
-                .hFull()
-                .p(16)
-                .gap(8)
-                .bgGradient(Rgba.fromHex(0x14171D), Rgba.fromHex(0x1B2028))
-                .child((try w.div())
-                .flexRow()
-                .gap(8)
-                .itemsCenter()
-                .child((try w.icon(self.tile, 16, 16)).rounded(4))
-                .child((try w.text("Diagnostic", .mono, 13, Rgba.white)).wavyUnderline(Rgba.fromHex(0xE5C07B))))
-                .child(try w.textRuns(&runs, .mono, 13))
-                .child(try w.custom(.{ .width = .{ .px = 40 }, .height = .{ .px = 40 } }, self.custom_ctx, CustomCtx.paint))
-                .child((try w.overlay()).topCenter(48).child(card));
+            try f.scene.insertPath(b, mask, Rgba.fromHex(0x98C379), &verts);
         }
     };
 
     var cctx = CustomCtx{};
     const dummy_tile = AtlasTile{ .atlas = .polychrome, .width = 16, .height = 16 };
-    try win.renderFrame(Builder{ .custom_ctx = &cctx, .tile = dummy_tile }, Builder.build);
+
+    // Pass 1: Layout-only verification that measureText performs ZERO atlas mutations!
+    frame.beginFrame();
+    const u = ui(&frame);
+    const runs = [_]TextRun{
+        .{ .text = "fn ", .color = Rgba.fromHex(0xC678DD) },
+        .{ .text = "main", .color = Rgba.fromHex(0x61AFEF), .wavy_underline = true, .underline_color = Rgba.fromHex(0xE06C75) },
+    };
+
+    const top_bar = (try u.div())
+        .flexRow()
+        .h(40)
+        .wFull()
+        .itemsCenter()
+        .justifyBetween()
+        .bg(Rgba.fromHex(0x1B2028))
+        .windowDragRegion()
+        .child(try u.text("Brand", .sans_bold, 13, Rgba.white))
+        .child((try u.div())
+        .id(10)
+        .w(80)
+        .h(28)
+        .bg(Rgba.fromHex(0x232A35))
+        .onClick(&cctx, CustomCtx.onBtnClick));
+
+    const card = (try u.div())
+        .w(280)
+        .h(120)
+        .p(12)
+        .bg(Rgba.fromHex(0x1B2028))
+        .rounded(8)
+        .shadow(.{})
+        .child(try u.text("Palette", .sans_bold, 14, Rgba.white));
+
+    const root = (try u.div())
+        .flexCol()
+        .wFull()
+        .hFull()
+        .gap(8)
+        .bgGradient(Rgba.fromHex(0x14171D), Rgba.fromHex(0x1B2028))
+        .child(top_bar)
+        .child((try u.div())
+        .flexRow()
+        .gap(8)
+        .itemsCenter()
+        .child((try u.icon(dummy_tile, 16, 16)).rounded(4))
+        .child((try u.text("Diagnostic", .mono, 13, Rgba.white)).wavyUnderline(Rgba.fromHex(0xE5C07B))))
+        .child(try u.textRuns(&runs, .mono, 13))
+        .child(try u.custom(.{ .width = .{ .px = 40 }, .height = .{ .px = 40 } }, &cctx, CustomCtx.paint))
+        .child((try u.overlay()).topCenter(48).child(card))
+        .intoElement();
+
+    const vp_mask = frame.viewportMask();
+    const root_node = try layoutElement(root, &frame);
+    frame.layout_tree.compute(root_node, frame.viewport_size);
+    // Pure layout measurement must not touch monochrome atlas at all!
+    try std.testing.expectEqual(@as(usize, 0), ts.atlas.stats().mono_glyph_count);
+
+    try prepaintElement(root, &frame, vp_mask, Point.zero, 0);
+    // Before deferred modal overlay is prepainted, top_bar drag region works cleanly:
+    frame.sortHitboxes();
+    try std.testing.expectEqual(ChromeHit.caption, frame.hitTestChrome(.{ .x = 200, .y = 20 }));
+    try std.testing.expectEqual(ChromeHit.client, frame.hitTestChrome(.{ .x = 600, .y = 20 }));
+
+    // After deferred modal overlay prepaint, modal blocks dragging through the backdrop:
+    try frame.prepaintDeferredOverlays();
+    frame.sortHitboxes();
+    try std.testing.expectEqual(ChromeHit.client, frame.hitTestChrome(.{ .x = 200, .y = 20 }));
+
+    try paintElement(root, &frame, vp_mask);
+    try frame.paintDeferredOverlays();
+    try frame.scene.finish();
+    frame.endFrame();
 
     try std.testing.expect(cctx.painted);
-    const st = win.scene.stats();
-    try std.testing.expect(st.quads >= 3);
+    const st = frame.scene.stats();
+    try std.testing.expect(st.quads >= 4);
     try std.testing.expect(st.shadows >= 1);
     try std.testing.expect(st.monochrome_sprites > 0);
     try std.testing.expect(st.polychrome_sprites == 1);

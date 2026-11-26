@@ -9,6 +9,8 @@ pub const gpu = @import("gpu.zig");
 pub const entity = @import("entity.zig");
 pub const focus = @import("focus.zig");
 pub const layout = @import("layout.zig");
+pub const app = @import("app.zig");
+pub const frame = @import("frame.zig");
 pub const element = @import("element.zig");
 pub const window = @import("window.zig");
 pub const test_platform = @import("test_platform.zig");
@@ -41,6 +43,10 @@ pub const KeyModifiers = types.KeyModifiers;
 pub const Keystroke = types.Keystroke;
 pub const MouseButton = types.MouseButton;
 pub const BoxShadow = types.BoxShadow;
+pub const CursorStyle = types.CursorStyle;
+pub const ChromeHit = types.ChromeHit;
+pub const WindowControlVTable = types.WindowControlVTable;
+pub const WindowHandle = types.WindowHandle;
 
 pub const Scene = scene.Scene;
 pub const ContentMask = scene.ContentMask;
@@ -52,8 +58,15 @@ pub const EntityStore = entity.EntityStore;
 pub const FocusTree = focus.FocusTree;
 pub const Keymap = focus.Keymap;
 pub const ActionId = focus.ActionId;
+pub const App = app.App;
+pub const FrameContext = frame.FrameContext;
 pub const Window = window.Window;
 pub const TextSystem = text.TextSystem;
 pub const TextEditor = editor.TextEditor;
 pub const GlyphAtlas = atlas.GlyphAtlas;
 pub const WaylandWindow = wayland.WaylandWindow;
+
+test "root barrel exports" {
+    const testing = @import("std").testing;
+    testing.refAllDecls(@This());
+}

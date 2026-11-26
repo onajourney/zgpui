@@ -2,6 +2,8 @@ const std = @import("std");
 const zgpui = @import("zgpui");
 
 const types = zgpui.types;
+const app_mod = zgpui.app;
+const frame_mod = zgpui.frame;
 const window_mod = zgpui.window;
 const element_mod = zgpui.element;
 const text_mod = zgpui.text;
@@ -16,6 +18,8 @@ const FontId = types.FontId;
 const Point = types.Point;
 const Rgba = types.Rgba;
 const Size = types.Size;
+const App = app_mod.App;
+const FrameContext = frame_mod.FrameContext;
 const Element = element_mod.Element;
 const Window = window_mod.Window;
 const TextSystem = text_mod.TextSystem;
@@ -43,7 +47,7 @@ const BenchApp = struct {
         const accent = Rgba.fromHex(0x61AFEF);
         const emerald = Rgba.fromHex(0x98C379);
 
-        win.scene.clear_color = bg;
+        win.scene().clear_color = bg;
 
         var root = (try win.div()).flexCol().sizeFull().bg(bg).overflowHidden();
 
@@ -145,8 +149,9 @@ const BenchApp = struct {
         return root.intoElement();
     }
 
-    fn renderRow(ctx: ?*anyopaque, row_index: usize, win: *Window) anyerror!*Element {
+    fn renderRow(ctx: ?*anyopaque, row_index: usize, frame: *FrameContext) anyerror!*Element {
         const self: *BenchApp = @ptrCast(@alignCast(ctx orelse return error.InvalidContext));
+        const u = element_mod.ui(frame);
         const bg = if ((row_index & 1) == 0) Rgba.fromHex(0x14171D) else Rgba.fromHex(0x181D25);
         const fg = Rgba.fromHex(0xE6ECF5);
         const muted = Rgba.fromHex(0x7A889C);
@@ -161,7 +166,7 @@ const BenchApp = struct {
             "VirtualList materialized only visible viewport rows",
         };
 
-        var row = (try win.div())
+        var row = (try u.div())
             .flexRow()
             .wFull()
             .h(BENCH_ROW_HEIGHT)
@@ -176,15 +181,15 @@ const BenchApp = struct {
                 "#000009", "#000010", "#000011", "#000012", "#000013", "#000014", "#000015", "#000016",
                 "#000017", "#000018", "#000019", "#000020", "#000021", "#000022", "#000023", "#000024",
             };
-            _ = row.child((try win.text(idx_tags[row_index % idx_tags.len], .mono, 11.5, muted)).w(68).shrink0());
+            _ = row.child((try u.text(idx_tags[row_index % idx_tags.len], .mono, 11.5, muted)).w(68).shrink0());
         } else {
-            const num_str = try win.frameAllocPrint("#{d:0>6}", .{row_index + 1});
-            _ = row.child((try win.text(num_str, .mono, 11.5, muted)).w(68).shrink0());
+            const num_str = try u.frameAllocPrint("#{d:0>6}", .{row_index + 1});
+            _ = row.child((try u.text(num_str, .mono, 11.5, muted)).w(68).shrink0());
         }
 
-        _ = row.child((try win.text("INFO", .mono_bold, 10.5, emerald)).w(46).shrink0());
-        _ = row.child((try win.text(subs[row_index % subs.len], .mono, 11.5, accent)).w(112).shrink0());
-        _ = row.child((try win.text(msgs[row_index % msgs.len], .sans, 12.0, fg)).grow());
+        _ = row.child((try u.text("INFO", .mono_bold, 10.5, emerald)).w(46).shrink0());
+        _ = row.child((try u.text(subs[row_index % subs.len], .mono, 11.5, accent)).w(112).shrink0());
+        _ = row.child((try u.text(msgs[row_index % msgs.len], .sans, 12.0, fg)).grow());
         return row.intoElement();
     }
 };
@@ -212,7 +217,7 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout_w.interface;
 
     try out.print("===========================================================================\n", .{});
-    try out.print("  zgpui Floor Benchmark (ReleaseFast, 1280x800, real DejaVu TTF)\n", .{});
+    try out.print("  zgpui v0.2.0 Floor Benchmark (ReleaseFast, 1280x800, real DejaVu TTF)\n", .{});
     try out.print("===========================================================================\n\n", .{});
 
     // -------------------------------------------------------------------------
@@ -221,18 +226,18 @@ pub fn main(init: std.process.Init) !void {
     var counting = CountingAllocator.init(gpa);
     const alloc = counting.allocator();
 
-    var ts = try TextSystem.init(alloc);
-    defer ts.deinit();
-    ts.loadDefaultSystemFonts(io);
+    var zgpui_app = try App.init(alloc);
+    defer zgpui_app.deinit();
+    zgpui_app.loadDefaultSystemFonts(io);
 
     var null_gpu = NullGpu.init(1280, 800);
-    var win = try Window.init(alloc, .{ .width = 1280, .height = 800 }, 1.0, null_gpu.gpu(), &ts);
+    var win = try Window.init(alloc, &zgpui_app, .{ .width = 1280, .height = 800 }, 1.0, null_gpu.gpu());
     defer win.deinit();
 
     var app = BenchApp{
         .static_rows_mode = true,
-        .icon_brand = try ts.atlas.insertPolychromeIcon(.brand, 18),
-        .icon_term = try ts.atlas.insertPolychromeIcon(.terminal, 13),
+        .icon_brand = try zgpui_app.text_system.atlas.insertPolychromeIcon(.brand, 18),
+        .icon_term = try zgpui_app.text_system.atlas.insertPolychromeIcon(.terminal, 13),
     };
 
     // Warm-up frames (populate glyph atlas, shaped-line cache, and arena slab capacity).
@@ -261,8 +266,8 @@ pub fn main(init: std.process.Init) !void {
     std.mem.sort(u64, &static_times_ns, {}, std.sort.asc(u64));
     const static_p50_us = percentileUs(&static_times_ns, 0.50);
     const static_p99_us = percentileUs(&static_times_ns, 0.99);
-    const st = win.scene.stats();
-    const vl = win.last_virtual_list_stats;
+    const st = win.sceneConst().stats();
+    const vl = win.lastVirtualListStats();
 
     try out.print("[1] Static-Viewport 100k-Row VirtualList CPU Frame Build (NullGpu, warm cache):\n", .{});
     try out.print("    total_rows={d}  visible_rendered={d}  primitives={d}  draw_batches={d}\n", .{
@@ -298,18 +303,18 @@ pub fn main(init: std.process.Init) !void {
     var scroll_counting = CountingAllocator.init(gpa);
     const s_alloc = scroll_counting.allocator();
 
-    var scroll_ts = try TextSystem.init(s_alloc);
-    defer scroll_ts.deinit();
-    scroll_ts.loadDefaultSystemFonts(io);
+    var scroll_zapp = try App.init(s_alloc);
+    defer scroll_zapp.deinit();
+    scroll_zapp.loadDefaultSystemFonts(io);
 
     var scroll_gpu = NullGpu.init(1280, 800);
-    var scroll_win = try Window.init(s_alloc, .{ .width = 1280, .height = 800 }, 1.0, scroll_gpu.gpu(), &scroll_ts);
+    var scroll_win = try Window.init(s_alloc, &scroll_zapp, .{ .width = 1280, .height = 800 }, 1.0, scroll_gpu.gpu());
     defer scroll_win.deinit();
 
     var scroll_app = BenchApp{
         .static_rows_mode = false, // format unique `#{d:0>6}` per visible row
-        .icon_brand = try scroll_ts.atlas.insertPolychromeIcon(.brand, 18),
-        .icon_term = try scroll_ts.atlas.insertPolychromeIcon(.terminal, 13),
+        .icon_brand = try scroll_zapp.text_system.atlas.insertPolychromeIcon(.brand, 18),
+        .icon_term = try scroll_zapp.text_system.atlas.insertPolychromeIcon(.terminal, 13),
     };
 
     // Prime initial glyphs and frame arena before counting scroll warm-up.
@@ -349,7 +354,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Post-warmup phase: all 2,048 LRU cache slots are populated; every frame forces ~22+ evictions!
     scroll_counting.resetCounts();
-    const cs_before = scroll_ts.cacheStats();
+    const cs_before = scroll_zapp.text_system.cacheStats();
     var steady_alloc_frames: usize = 0;
 
     for (0..N_STEADY_SCROLL) |i| {
@@ -366,7 +371,7 @@ pub fn main(init: std.process.Init) !void {
         if (after_ops > before_ops) steady_alloc_frames += 1;
         steady_scroll_ns[i] = @intCast(@max(0, t0.durationTo(t1).nanoseconds));
     }
-    const cs_after = scroll_ts.cacheStats();
+    const cs_after = scroll_zapp.text_system.cacheStats();
     const scroll_hits = cs_after.hits -| cs_before.hits;
     const scroll_misses = cs_after.misses -| cs_before.misses;
     const scroll_total = scroll_hits + scroll_misses;
@@ -496,7 +501,7 @@ pub fn main(init: std.process.Init) !void {
     // -------------------------------------------------------------------------
     var soft = try SoftGpu.init(gpa, 1280, 800);
     defer soft.deinit();
-    var soft_win = try Window.init(gpa, .{ .width = 1280, .height = 800 }, 1.0, soft.gpu(), &ts);
+    var soft_win = try Window.init(gpa, &zgpui_app, .{ .width = 1280, .height = 800 }, 1.0, soft.gpu());
     defer soft_win.deinit();
 
     // Warm-up
@@ -527,8 +532,8 @@ pub fn main(init: std.process.Init) !void {
         soft_p99_ms,
     });
     try out.print("    primitives={d}   batches={d}   (no damage tracking; full-frame CPU software raster)\n\n", .{
-        soft_win.scene.stats().totalPrimitives(),
-        soft_win.scene.stats().batches,
+        soft_win.sceneConst().stats().totalPrimitives(),
+        soft_win.sceneConst().stats().batches,
     });
 
     // -------------------------------------------------------------------------

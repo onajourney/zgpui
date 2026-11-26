@@ -36,6 +36,7 @@ pub const ShapedLine = struct {
     line_height: f32 = 18,
     font_id: FontId = .sans,
     font_size: f32 = 14,
+    scale_factor: f32 = 1.0,
     atlas_generation: u32 = 0,
     glyphs: []const PositionedGlyph = &.{},
 
@@ -68,6 +69,7 @@ pub const CacheStats = struct {
     capacity: usize,
     hits: u64,
     misses: u64,
+    evictions: u64 = 0,
 };
 
 const MAX_FONT_SLOTS: usize = 8;
@@ -91,10 +93,11 @@ const CacheKey = struct {
     text_len: usize,
     font_id: FontId,
     size_quarter_px: u16,
+    scale_q64: u16,
 };
 
 const CacheSlot = struct {
-    key: CacheKey = .{ .text_hash = 0, .text_len = 0, .font_id = .sans, .size_quarter_px = 0 },
+    key: CacheKey = .{ .text_hash = 0, .text_len = 0, .font_id = .sans, .size_quarter_px = 0, .scale_q64 = 64 },
     occupied: bool = false,
     in_lru: bool = false,
     in_free: bool = false,
@@ -110,7 +113,8 @@ const CacheSlot = struct {
     }
 };
 
-/// Font manager, dual glyph atlas owner, O(1) doubly-linked LRU shaped-line cache, and scene text painter.
+/// Stateless-DPI font manager, dual glyph atlas owner, O(1) doubly-linked LRU shaped-line cache,
+/// and scene text painter. Safe to share across multiple windows at different DPI scales.
 pub const TextSystem = struct {
     allocator: std.mem.Allocator,
     atlas: GlyphAtlas,
@@ -133,10 +137,7 @@ pub const TextSystem = struct {
     // Public telemetry counters for benchmarks & workbench metrics
     cache_hits: u64 = 0,
     cache_misses: u64 = 0,
-
-    // HiDPI display scale factor: glyphs rasterize at `font_size * scale_factor` physical pixels
-    // while layout metrics remain in logical pixels so text stays 1:1 pixel-crisp on 125%/150%/200% displays.
-    scale_factor: f32 = 1.0,
+    cache_evictions: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) !TextSystem {
         return initWithAtlasConfig(allocator, .{});
@@ -312,18 +313,34 @@ pub const TextSystem = struct {
         };
     }
 
-    /// Shape a single line of UTF-8 text (with kerning & atlas glyph rasterization).
-    /// Returns a pointer to a cached `ShapedLine` valid until the slot is evicted by subsequent
-    /// `shapeLine` misses or cleared by `setScaleFactor` / `loadFont*`.
-    /// Cache hits perform strictly O(1) work and 0 heap allocations.
+    /// Shape a single line of UTF-8 text at `scale_factor = 1.0` (convenience wrapper over `shapeLineScaled`).
     pub fn shapeLine(self: *TextSystem, text: []const u8, font_id: FontId, font_size: f32) !*const ShapedLine {
+        return self.shapeLineScaled(text, font_id, font_size, 1.0);
+    }
+
+    /// Shape a single line of UTF-8 text at an explicit DPI `scale_factor` (with kerning & atlas glyph rasterization).
+    /// Multiple scales (e.g. 1.0x, 1.25x, 1.5x, 2.0x) coexist in the same O(1) doubly-linked LRU cache with 0 thrashing.
+    /// Returns a pointer to a cached `ShapedLine` valid until the slot is evicted by subsequent
+    /// `shapeLine*` misses or cleared by `loadFont*`.
+    /// Cache hits perform strictly O(1) work and 0 heap allocations.
+    pub fn shapeLineScaled(
+        self: *TextSystem,
+        text: []const u8,
+        font_id: FontId,
+        font_size: f32,
+        scale_factor: f32,
+    ) !*const ShapedLine {
         const sz = sanitizeFontSize(font_size);
         const qpx = sizeQuarterPx(sz);
+        const safe_scale = sanitizeScaleFactor(scale_factor);
+        const sq64 = scaleQ64(safe_scale);
+        const eff_scale = @as(f32, @floatFromInt(sq64)) / 64.0;
         const key = CacheKey{
             .text_hash = std.hash.Wyhash.hash(0x9E37_79B9_7F4A_7C15, text),
             .text_len = text.len,
             .font_id = font_id,
             .size_quarter_px = qpx,
+            .scale_q64 = sq64,
         };
         const current_gen = self.atlas.mono.generation;
 
@@ -343,7 +360,7 @@ pub const TextSystem = struct {
                 _ = self.cache_map.remove(key);
                 self.releaseSlot(slot_idx);
             }
-            try self.populateSlot(slot, key, text, font_id, sz, qpx);
+            try self.populateSlot(slot, key, text, font_id, sz, qpx, eff_scale);
             self.lruTouch(slot_idx);
             return &slot.line;
         }
@@ -354,13 +371,14 @@ pub const TextSystem = struct {
         if (slot.occupied) {
             _ = self.cache_map.remove(slot.key);
             slot.occupied = false;
+            self.cache_evictions += 1;
         }
         self.lruRemove(slot_idx);
         errdefer {
             _ = self.cache_map.remove(key);
             self.releaseSlot(slot_idx);
         }
-        try self.populateSlot(slot, key, text, font_id, sz, qpx);
+        try self.populateSlot(slot, key, text, font_id, sz, qpx, eff_scale);
         try self.cache_map.put(self.allocator, key, slot_idx);
         self.lruPushFront(slot_idx);
         return &slot.line;
@@ -447,6 +465,7 @@ pub const TextSystem = struct {
         font_id: FontId,
         font_size: f32,
         logical_qpx: u16,
+        scale_factor: f32,
     ) !void {
         // Never leave `slot.occupied = true` with a dangling `slot.line.glyphs` if any
         // subsequent allocation fails partway through shaping.
@@ -467,8 +486,7 @@ pub const TextSystem = struct {
         var prev_gid: ?u16 = null;
         var i: usize = 0;
 
-        const scale = self.scale_factor;
-        const phys_size = sanitizePhysicalFontSize(font_size * scale);
+        const phys_size = sanitizePhysicalFontSize(font_size * scale_factor);
         const phys_qpx = sizeQuarterPx(phys_size);
 
         while (i < text.len) {
@@ -543,6 +561,7 @@ pub const TextSystem = struct {
             .line_height = sm.line_height,
             .font_id = font_id,
             .font_size = font_size,
+            .scale_factor = scale_factor,
             .atlas_generation = self.atlas.mono.generation,
             .glyphs = slot.glyphs_buf.items,
         };
@@ -642,9 +661,67 @@ pub const TextSystem = struct {
         return ttf.FallbackFont.advanceWidth(logical_size);
     }
 
-    pub fn measureText(self: *TextSystem, text: []const u8, font_id: FontId, font_size: f32) !Size {
-        const line = try self.shapeLine(text, font_id, font_size);
-        return .{ .width = line.width, .height = line.line_height };
+    /// Pure-metric text measurement: computes exact logical `(width, line_height)` directly from
+    /// font `advanceWidth` + `kerning` (or `FallbackFont`) with ZERO atlas mutation, ZERO cache
+    /// mutation, and ZERO heap allocations. Matches `shapeLine` / `shapeLineScaled`'s `.width` and
+    /// `.line_height` for all loaded fonts and fallback codepoints.
+    pub fn measureText(self: *const TextSystem, text: []const u8, font_id: FontId, font_size: f32) Size {
+        const sz = sanitizeFontSize(font_size);
+        const font_opt = self.resolveFont(font_id);
+        const sm = if (font_opt) |f|
+            f.scaledMetrics(sz)
+        else
+            ttf.FallbackFont.scaledMetrics(sz);
+
+        var pen_x: f32 = 0.0;
+        var prev_gid: ?u16 = null;
+        var i: usize = 0;
+
+        while (i < text.len) {
+            const decoded = decodeUtf8Resilient(text[i..]);
+            const cp = decoded.cp;
+            const blen = decoded.len;
+
+            if (cp == '\r' or cp == '\n') {
+                i += blen;
+                continue;
+            }
+
+            if (cp == '\t') {
+                const space_adv = self.spaceAdvance(font_opt, sz);
+                pen_x += space_adv * 4.0;
+                prev_gid = null;
+                i += blen;
+                continue;
+            }
+
+            const gid: u16 = if (font_opt) |f| f.glyphIndex(cp) else 0;
+            if (font_opt) |f| {
+                if (prev_gid) |pg| {
+                    pen_x += f.kerning(pg, gid, sz);
+                }
+            }
+
+            pen_x += self.computeLogicalAdvance(font_opt, gid, cp, sz, false);
+            prev_gid = gid;
+            i += blen;
+        }
+
+        return .{ .width = pen_x, .height = sm.line_height };
+    }
+
+    /// Pure-metric measurement across multiple styled runs (0 atlas mutations, 0 heap allocations).
+    pub fn measureRuns(self: *const TextSystem, runs: []const TextRun, font_id: FontId, font_size: f32) Size {
+        const base = self.lineMetrics(font_id, font_size);
+        var total_w: f32 = 0.0;
+        var max_h: f32 = base.line_height;
+        for (runs) |run| {
+            const fid = run.font_id orelse font_id;
+            const s = self.measureText(run.text, fid, font_size);
+            total_w += s.width;
+            max_h = @max(max_h, s.height);
+        }
+        return .{ .width = total_w, .height = max_h };
     }
 
     /// Map a UTF-8 byte offset in a shaped line to its horizontal x coordinate (px from line start).
@@ -668,7 +745,7 @@ pub const TextSystem = struct {
         return last.byte_index + @as(usize, last.byte_len);
     }
 
-    /// Paint a single-color line of text into `scene` at `origin` (top-left of line box).
+    /// Paint a single-color line of text into `scene` at `origin` with `scale_factor = 1.0`.
     pub fn paintLine(
         self: *TextSystem,
         scene: *Scene,
@@ -679,16 +756,32 @@ pub const TextSystem = struct {
         font_size: f32,
         color: Rgba,
     ) !Size {
-        const line = try self.shapeLine(text, font_id, font_size);
+        return self.paintLineScaled(scene, origin, mask, text, font_id, font_size, color, 1.0);
+    }
+
+    /// Paint a single-color line of text into `scene` at `origin` (top-left of line box)
+    /// rasterized for the specified DPI `scale_factor`.
+    pub fn paintLineScaled(
+        self: *TextSystem,
+        scene: *Scene,
+        origin: Point,
+        mask: ContentMask,
+        text: []const u8,
+        font_id: FontId,
+        font_size: f32,
+        color: Rgba,
+        scale_factor: f32,
+    ) !Size {
+        const line = try self.shapeLineScaled(text, font_id, font_size, scale_factor);
         if (!color.isVisible() or mask.bounds.isEmpty()) {
             return .{ .width = line.width, .height = line.line_height };
         }
         const baseline_y = origin.y + line.ascent;
-        try emitShapedLineSprites(scene, origin.x, baseline_y, mask, line, color, self.atlas.mono.generation, self.scale_factor);
+        try emitShapedLineSprites(scene, origin.x, baseline_y, mask, line, color, self.atlas.mono.generation, line.scale_factor);
         return .{ .width = line.width, .height = line.line_height };
     }
 
-    /// Paint multi-color syntax-highlighted text runs on a single baseline (with optional straight/wavy underlines).
+    /// Paint multi-color syntax-highlighted text runs on a single baseline at `scale_factor = 1.0`.
     pub fn paintRuns(
         self: *TextSystem,
         scene: *Scene,
@@ -697,6 +790,21 @@ pub const TextSystem = struct {
         runs: []const TextRun,
         font_id: FontId,
         font_size: f32,
+    ) !Size {
+        return self.paintRunsScaled(scene, origin, mask, runs, font_id, font_size, 1.0);
+    }
+
+    /// Paint multi-color syntax-highlighted text runs on a single baseline (with optional straight/wavy
+    /// underlines) rasterized for the specified DPI `scale_factor`.
+    pub fn paintRunsScaled(
+        self: *TextSystem,
+        scene: *Scene,
+        origin: Point,
+        mask: ContentMask,
+        runs: []const TextRun,
+        font_id: FontId,
+        font_size: f32,
+        scale_factor: f32,
     ) !Size {
         const base = self.lineMetrics(font_id, font_size);
         if (runs.len == 0) {
@@ -707,9 +815,9 @@ pub const TextSystem = struct {
 
         for (runs) |run| {
             const rfont = run.font_id orelse font_id;
-            const line = try self.shapeLine(run.text, rfont, font_size);
+            const line = try self.shapeLineScaled(run.text, rfont, font_size, scale_factor);
             if (run.color.isVisible() and !mask.bounds.isEmpty()) {
-                try emitShapedLineSprites(scene, pen_x, baseline_y, mask, line, run.color, self.atlas.mono.generation, self.scale_factor);
+                try emitShapedLineSprites(scene, pen_x, baseline_y, mask, line, run.color, self.atlas.mono.generation, line.scale_factor);
             }
             if ((run.underline or run.wavy_underline) and line.width > 0.0 and !mask.bounds.isEmpty()) {
                 const ucolor = run.underline_color orelse run.color;
@@ -727,7 +835,7 @@ pub const TextSystem = struct {
         return .{ .width = pen_x - origin.x, .height = base.line_height };
     }
 
-    /// Upload dirty monochrome and/or polychrome atlases to the GPU backend (no-op when clean).
+    /// Upload dirty monochrome and/or polychrome atlases to a single GPU backend (no-op when clean).
     pub fn syncAtlasToGpu(self: *TextSystem, g: gpu.Gpu) !void {
         if (self.atlas.pendingUpload(.monochrome)) |up| {
             try g.uploadAtlas(up);
@@ -739,11 +847,27 @@ pub const TextSystem = struct {
         }
     }
 
-    pub fn setScaleFactor(self: *TextSystem, scale: f32) void {
-        const safe = if (std.math.isFinite(scale) and scale > 0.0 and scale <= 16.0) scale else 1.0;
-        if (@abs(safe - self.scale_factor) > 0.001) {
-            self.scale_factor = safe;
-            self.invalidateCache();
+    /// Multi-window GPU sync: uploads monochrome/polychrome atlas planes whenever the atlas revision
+    /// exceeds the caller window's tracked revision (0 mutations to shared `TextSystem`, no-op when synced).
+    pub fn syncAtlasToGpuTracked(
+        self: *const TextSystem,
+        g: gpu.Gpu,
+        synced_mono_rev: *u64,
+        synced_poly_rev: *u64,
+    ) !void {
+        const mono_rev = self.atlas.uploadRevision(.monochrome);
+        if (mono_rev != synced_mono_rev.*) {
+            if (self.atlas.uploadSnapshot(.monochrome)) |up| {
+                try g.uploadAtlas(up);
+                synced_mono_rev.* = mono_rev;
+            }
+        }
+        const poly_rev = self.atlas.uploadRevision(.polychrome);
+        if (poly_rev != synced_poly_rev.*) {
+            if (self.atlas.uploadSnapshot(.polychrome)) |up| {
+                try g.uploadAtlas(up);
+                synced_poly_rev.* = poly_rev;
+            }
         }
     }
 
@@ -753,6 +877,7 @@ pub const TextSystem = struct {
             .capacity = self.slots.len,
             .hits = self.cache_hits,
             .misses = self.cache_misses,
+            .evictions = self.cache_evictions,
         };
     }
 
@@ -817,6 +942,17 @@ fn sanitizePhysicalFontSize(size: f32) f32 {
 
 fn sizeQuarterPx(size: f32) u16 {
     return @intFromFloat(std.math.clamp(@round(size * 4.0), 16.0, 2048.0));
+}
+
+fn sanitizeScaleFactor(scale: f32) f32 {
+    if (std.math.isFinite(scale) and scale > 0.0) {
+        return std.math.clamp(scale, 0.25, 16.0);
+    }
+    return 1.0;
+}
+
+fn scaleQ64(scale: f32) u16 {
+    return @intFromFloat(std.math.clamp(@round(scale * 64.0), 16.0, 1024.0));
 }
 
 fn decodeUtf8Resilient(bytes: []const u8) struct { cp: u21, len: u8 } {
@@ -900,7 +1036,7 @@ test "TextSystem works cleanly with built-in fallback font when no TTF loaded" {
     defer ts.deinit();
 
     try std.testing.expect(!ts.hasLoadedFont(.sans));
-    const sz = try ts.measureText("Fallback works!", .sans, 14.0);
+    const sz = ts.measureText("Fallback works!", .sans, 14.0);
     try std.testing.expect(sz.width > 60.0);
     try std.testing.expect(sz.height >= 14.0);
 }
@@ -1102,23 +1238,168 @@ test "TextSystem HiDPI physical size clamp (512px) and DPI-consistent fallback a
 
     // Fallback-rendered PUA codepoints must have identical logical width at 1.0x, 1.5x, and 2.0x.
     const pua = "\u{E000}\u{E001}\u{E002}";
-    ts.setScaleFactor(1.0);
-    const w_1x = (try ts.shapeLine(pua, .sans, 14.0)).width;
-    ts.setScaleFactor(1.5);
-    const w_15x = (try ts.shapeLine(pua, .sans, 14.0)).width;
-    ts.setScaleFactor(2.0);
-    const w_2x = (try ts.shapeLine(pua, .sans, 14.0)).width;
+    const w_1x = (try ts.shapeLineScaled(pua, .sans, 14.0, 1.0)).width;
+    const w_15x = (try ts.shapeLineScaled(pua, .sans, 14.0, 1.5)).width;
+    const w_2x = (try ts.shapeLineScaled(pua, .sans, 14.0, 2.0)).width;
     try std.testing.expectApproxEqAbs(w_1x, w_15x, 0.001);
     try std.testing.expectApproxEqAbs(w_1x, w_2x, 0.001);
 
     // At 2.0x HiDPI, 200px logical text rasterizes at 400px physical (NOT clamped to 256px!).
     if (ts.hasLoadedFont(.sans)) {
-        ts.setScaleFactor(2.0);
-        const big = try ts.shapeLine("H", .sans, 200.0);
+        const big = try ts.shapeLineScaled("H", .sans, 200.0, 2.0);
         try std.testing.expect(big.glyphs.len == 1);
         // Cap height at 400px physical is ~292px (old 256px clamp shrunk it to ~187px).
         try std.testing.expect(big.glyphs[0].tile.height > 250);
     }
+}
+
+test "TextSystem pure-metric measureText performs 0 atlas mutations, 0 allocs, and matches shapeLineScaled" {
+    const samples = [_][]const u8{
+        "",
+        "Hello zgpui!",
+        "AVAWToVaTe", // kerning-sensitive pairs
+        "tab\tseparated\tcolumns",
+        "ignore\r\nnewlines",
+        "café → 100k • zgpui",
+        "\u{E000}\u{E001}\u{E002}", // PUA fallback glyphs
+        "bad\xFF\xFE\x80utf8",
+    };
+
+    // Verify BOTH fallback-only AND system-font-loaded configurations.
+    inline for (.{ false, true }) |load_fonts| {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+        var ts = try TextSystem.init(fa.allocator());
+        defer ts.deinit();
+        if (load_fonts) {
+            ts.loadDefaultSystemFonts(std.testing.io);
+        }
+
+        // Fresh TextSystem has 0 cached glyphs and clean monochrome atlas.
+        try std.testing.expectEqual(@as(usize, 0), ts.atlas.stats().mono_glyph_count);
+        try std.testing.expect(ts.atlas.pendingUpload(.monochrome) == null);
+
+        // Lock allocator so ANY allocation inside `measureText` would immediately fail or register.
+        const allocs_before = fa.alloc_index;
+        fa.fail_index = allocs_before;
+
+        var measured: [samples.len]Size = undefined;
+        for (samples, 0..) |s, idx| {
+            measured[idx] = ts.measureText(s, .sans, 16.0);
+        }
+        // Also test NaN font size resilience with 0 allocations.
+        const nan_sz = ts.measureText("NaN size", .mono, std.math.nan(f32));
+        try std.testing.expect(std.math.isFinite(nan_sz.width) and nan_sz.width > 0.0);
+        try std.testing.expect(std.math.isFinite(nan_sz.height) and nan_sz.height >= 14.0);
+
+        // Also test measureRuns (0 allocs, 0 atlas mutations)
+        const runs = [_]TextRun{
+            .{ .text = "pub fn ", .color = Rgba.white, .font_id = .mono_bold },
+            .{ .text = "measure", .color = Rgba.white },
+            .{ .text = "(x: f32)", .color = Rgba.white, .font_id = .mono },
+        };
+        const runs_sz = ts.measureRuns(&runs, .sans, 14.0);
+        try std.testing.expect(runs_sz.width > 50.0);
+
+        // Assert ZERO heap allocations, ZERO atlas tiles rasterized, ZERO pending upload, ZERO cache entries!
+        try std.testing.expectEqual(allocs_before, fa.alloc_index);
+        try std.testing.expectEqual(@as(usize, 0), ts.atlas.stats().mono_glyph_count);
+        try std.testing.expect(ts.atlas.pendingUpload(.monochrome) == null);
+        try std.testing.expectEqual(@as(usize, 0), ts.cacheStats().entries);
+
+        // Unlock allocator and verify `measureText` matches `shapeLineScaled` at 1.0x AND 2.0x within < 1e-4 px!
+        fa.fail_index = std.math.maxInt(usize);
+        for (samples, 0..) |s, idx| {
+            const line_1x = try ts.shapeLineScaled(s, .sans, 16.0, 1.0);
+            const line_2x = try ts.shapeLineScaled(s, .sans, 16.0, 2.0);
+            try std.testing.expectApproxEqAbs(measured[idx].width, line_1x.width, 1e-4);
+            try std.testing.expectApproxEqAbs(measured[idx].width, line_2x.width, 1e-4);
+            try std.testing.expectApproxEqAbs(measured[idx].height, line_1x.line_height, 1e-4);
+            try std.testing.expectApproxEqAbs(measured[idx].height, line_2x.line_height, 1e-4);
+        }
+
+        // Verify paintLineScaled & paintRunsScaled match measureText / measureRuns at 1.0x and 2.0x.
+        var sc1 = Scene.init(fa.allocator());
+        defer sc1.deinit();
+        var sc2 = Scene.init(fa.allocator());
+        defer sc2.deinit();
+        const mask = ContentMask{ .bounds = Bounds.init(0, 0, 800, 600) };
+        const p1 = try ts.paintLineScaled(&sc1, .{ .x = 10, .y = 10 }, mask, "Hello", .sans, 16.0, Rgba.white, 1.0);
+        const p2 = try ts.paintLineScaled(&sc2, .{ .x = 10, .y = 10 }, mask, "Hello", .sans, 16.0, Rgba.white, 2.0);
+        try std.testing.expectApproxEqAbs(p1.width, p2.width, 1e-4);
+        try std.testing.expectEqual(sc1.monochrome_sprites.items.len, sc2.monochrome_sprites.items.len);
+        try std.testing.expect(sc2.monochrome_sprites.items[0].tile.height > sc1.monochrome_sprites.items[0].tile.height);
+
+        const pr1 = try ts.paintRunsScaled(&sc1, .{ .x = 10, .y = 40 }, mask, &runs, .sans, 14.0, 1.0);
+        const pr2 = try ts.paintRunsScaled(&sc2, .{ .x = 10, .y = 40 }, mask, &runs, .sans, 14.0, 2.0);
+        try std.testing.expectApproxEqAbs(runs_sz.width, pr1.width, 1e-4);
+        try std.testing.expectApproxEqAbs(runs_sz.width, pr2.width, 1e-4);
+    }
+}
+
+test "TextSystem stateless multi-DPI cache coexists across 1.0x/1.25x/1.5x/2.0x with 0 evictions and 100% repeat hits" {
+    const alloc = std.testing.allocator;
+    var ts = try TextSystem.init(alloc);
+    defer ts.deinit();
+    ts.loadDefaultSystemFonts(std.testing.io);
+
+    const lines = [_][]const u8{
+        "zgpui v0.2.0 — Multi-Window HiDPI",
+        "pub fn shapeLineScaled(self: *TextSystem) !*const ShapedLine",
+        "Window A @ 1.0x | Window B @ 2.0x",
+    };
+    const scales = [_]f32{ 1.0, 1.25, 1.5, 2.0 };
+
+    // Warmup pass across all scales & lines.
+    for (scales) |sc| {
+        for (lines) |ln| {
+            _ = try ts.shapeLineScaled(ln, .sans, 14.0, sc);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, lines.len * scales.len), ts.cacheStats().entries);
+    try std.testing.expectEqual(@as(u64, 0), ts.cacheStats().evictions);
+
+    // Distinct DPI scales produce distinct cached ShapedLines and distinct physical atlas tile sizes.
+    const l1 = try ts.shapeLineScaled(lines[0], .sans, 14.0, 1.0);
+    const l2 = try ts.shapeLineScaled(lines[0], .sans, 14.0, 2.0);
+    try std.testing.expect(l1 != l2);
+    try std.testing.expectApproxEqAbs(l1.width, l2.width, 1e-4);
+    try std.testing.expect(l2.glyphs[0].tile.height > l1.glyphs[0].tile.height);
+
+    // Alternate 1.0x and 2.0x (and fractional scales) for 20 rounds -> 0 misses, 0 evictions, 100% hits!
+    const hits_before = ts.cache_hits;
+    const misses_before = ts.cache_misses;
+    var expected_hits: u64 = 0;
+    for (0..20) |_| {
+        for (lines) |ln| {
+            _ = try ts.shapeLineScaled(ln, .sans, 14.0, 1.0);
+            _ = try ts.shapeLineScaled(ln, .sans, 14.0, 2.0);
+            _ = try ts.shapeLineScaled(ln, .sans, 14.0, 1.25);
+            _ = try ts.shapeLineScaled(ln, .sans, 14.0, 1.5);
+            expected_hits += 4;
+        }
+    }
+    try std.testing.expectEqual(misses_before, ts.cache_misses);
+    try std.testing.expectEqual(hits_before + expected_hits, ts.cache_hits);
+    try std.testing.expectEqual(@as(u64, 0), ts.cache_evictions);
+
+    // Verify independent multi-window GPU sync via syncAtlasToGpuTracked.
+    var gpu_a = gpu.NullGpu.init(800, 600);
+    var gpu_b = gpu.NullGpu.init(1600, 1200);
+    var a_mono: u64 = 0;
+    var a_poly: u64 = 0;
+    var b_mono: u64 = 0;
+    var b_poly: u64 = 0;
+
+    try ts.syncAtlasToGpuTracked(gpu_a.gpu(), &a_mono, &a_poly);
+    try ts.syncAtlasToGpuTracked(gpu_b.gpu(), &b_mono, &b_poly);
+    try std.testing.expectEqual(@as(usize, 1), gpu_a.atlas_uploads);
+    try std.testing.expectEqual(@as(usize, 1), gpu_b.atlas_uploads);
+
+    // Steady-state repeat -> 0 additional uploads on either GPU.
+    try ts.syncAtlasToGpuTracked(gpu_a.gpu(), &a_mono, &a_poly);
+    try ts.syncAtlasToGpuTracked(gpu_b.gpu(), &b_mono, &b_poly);
+    try std.testing.expectEqual(@as(usize, 1), gpu_a.atlas_uploads);
+    try std.testing.expectEqual(@as(usize, 1), gpu_b.atlas_uploads);
 }
 
 test "TextSystem populateSlot OOM leaves no dangling slot or leak" {
