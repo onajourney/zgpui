@@ -402,6 +402,8 @@ pub const WindowControlVTable = struct {
     toggle_maximize: *const fn (ptr: *anyopaque) void,
     close: *const fn (ptr: *anyopaque) void,
     set_cursor: *const fn (ptr: *anyopaque, style: CursorStyle) void,
+    /// Optional thread-safe async wakeup requesting the host OS event loop to paint a fresh frame.
+    request_redraw: ?*const fn (ptr: *anyopaque) void = null,
 };
 
 pub const WindowHandle = struct {
@@ -424,6 +426,12 @@ pub const WindowHandle = struct {
 
     pub fn setCursorStyle(self: WindowHandle, style: CursorStyle) void {
         if (self.ptr) |p| if (self.vtable) |v| v.set_cursor(p, style);
+    }
+
+    /// Thread-safe wakeup requesting the host OS event loop to schedule a repaint
+    /// (e.g. from background I/O, network, or timer threads while idle at 0% CPU).
+    pub fn requestRedraw(self: WindowHandle) void {
+        if (self.ptr) |p| if (self.vtable) |v| if (v.request_redraw) |f| f(p);
     }
 };
 
@@ -454,4 +462,28 @@ test "types geometry and color helpers" {
     try std.testing.expectEqual([4]u8{ 0x1E, 0x22, 0x2A, 0xFF }, u);
     try std.testing.expectEqual(@as(f32, 0.0), sanitizeNonNeg(std.math.nan(f32)));
     try std.testing.expectEqual(@as(f32, 0.0), sanitizeNonNeg(std.math.inf(f32)));
+
+    // WindowHandle.requestRedraw() noop and vtable dispatch.
+    WindowHandle.noop.requestRedraw();
+    const FakeState = struct {
+        wakes: u32 = 0,
+        fn noopFn(_: *anyopaque) void {}
+        fn noopCursor(_: *anyopaque, _: CursorStyle) void {}
+        fn onWake(ptr: *anyopaque) void {
+            const st: *@This() = @ptrCast(@alignCast(ptr));
+            st.wakes += 1;
+        }
+    };
+    var fake = FakeState{};
+    const vt = WindowControlVTable{
+        .minimize = FakeState.noopFn,
+        .toggle_maximize = FakeState.noopFn,
+        .close = FakeState.noopFn,
+        .set_cursor = FakeState.noopCursor,
+        .request_redraw = FakeState.onWake,
+    };
+    const handle = WindowHandle{ .ptr = &fake, .vtable = &vt };
+    handle.requestRedraw();
+    handle.requestRedraw();
+    try std.testing.expectEqual(@as(u32, 2), fake.wakes);
 }

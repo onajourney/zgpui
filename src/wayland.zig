@@ -849,6 +849,7 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
     pub const LinuxWaylandWindow = struct {
         allocator: std.mem.Allocator,
         sock_fd: linux.fd_t = -1,
+        wake_fd: linux.fd_t = -1,
         next_id: u32 = 2,
 
         // Bound globals
@@ -916,9 +917,15 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
                 resolveEnvSocketPath(&path_buf) catch return error.SocketPathMissing;
 
             const fd = try connectUnixSocket(sock_path);
+            var wake_fd: linux.fd_t = -1;
+            const efd_rc = linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
+            if (linux.errno(efd_rc) == .SUCCESS) {
+                wake_fd = @intCast(efd_rc);
+            }
             var self: WaylandWindow = .{
                 .allocator = allocator,
                 .sock_fd = fd,
+                .wake_fd = wake_fd,
                 .width = @max(1, width),
                 .height = @max(1, height),
             };
@@ -966,11 +973,42 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
                 }
             }
             self.active_shm_slot = null;
+            const wfd = @atomicRmw(linux.fd_t, &self.wake_fd, .Xchg, -1, .acq_rel);
+            if (wfd >= 0) {
+                _ = linux.close(wfd);
+            }
             if (self.sock_fd >= 0) {
                 _ = linux.close(self.sock_fd);
                 self.sock_fd = -1;
             }
             self.rx_buf.deinit(self.allocator);
+        }
+
+        const control_vtable = types.WindowControlVTable{
+            .minimize = noopControl,
+            .toggle_maximize = noopControl,
+            .close = closeVTable,
+            .set_cursor = noopCursor,
+            .request_redraw = requestRedrawVTable,
+        };
+
+        fn noopControl(_: *anyopaque) void {}
+        fn noopCursor(_: *anyopaque, _: types.CursorStyle) void {}
+        fn closeVTable(ptr: *anyopaque) void {
+            const self: *WaylandWindow = @ptrCast(@alignCast(ptr));
+            self.closed = true;
+            self.requestRedraw();
+        }
+        fn requestRedrawVTable(ptr: *anyopaque) void {
+            const self: *WaylandWindow = @ptrCast(@alignCast(ptr));
+            self.requestRedraw();
+        }
+
+        pub fn windowHandle(self: *WaylandWindow) types.WindowHandle {
+            return .{
+                .ptr = self,
+                .vtable = &control_vtable,
+            };
         }
 
         fn sendGetRegistry(self: *WaylandWindow, reg_id: u32) WaylandError!void {
@@ -1169,8 +1207,13 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
             return false;
         }
 
+        /// Thread-safe wakeup requesting a fresh frame (sets `needs_render` and signals `eventfd`).
         pub fn requestRedraw(self: *WaylandWindow) void {
             self.needs_render = true;
+            const fd = @atomicLoad(linux.fd_t, &self.wake_fd, .acquire);
+            if (fd < 0) return;
+            var one: u64 = 1;
+            _ = linux.write(fd, std.mem.asBytes(&one), @sizeOf(u64));
         }
 
         pub fn clearRedraw(self: *WaylandWindow) void {
@@ -1297,13 +1340,21 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
 
         /// Event-driven poll + Wayland wire message dispatch (`timeout_ms = -1` blocks at 0% idle CPU).
         pub fn pollAndDispatch(self: *WaylandWindow, timeout_ms: i32) WaylandError!bool {
-            var pfd = [_]linux.pollfd{.{
-                .fd = self.sock_fd,
-                .events = linux.POLL.IN,
-                .revents = 0,
-            }};
+            var pfd = [_]linux.pollfd{
+                .{
+                    .fd = self.sock_fd,
+                    .events = linux.POLL.IN,
+                    .revents = 0,
+                },
+                .{
+                    .fd = self.wake_fd,
+                    .events = linux.POLL.IN,
+                    .revents = 0,
+                },
+            };
+            const nfds: usize = if (self.wake_fd >= 0) 2 else 1;
             while (true) {
-                const prc = linux.poll(&pfd, 1, timeout_ms);
+                const prc = linux.poll(&pfd, nfds, timeout_ms);
                 const err = linux.errno(prc);
                 if (err == .INTR) continue;
                 if (err != .SUCCESS) return error.PollFailed;
@@ -1311,14 +1362,22 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
                 break;
             }
 
+            var woke = false;
+            if (nfds == 2 and (pfd[1].revents & linux.POLL.IN) != 0) {
+                var val: u64 = 0;
+                _ = linux.read(self.wake_fd, std.mem.asBytes(&val), @sizeOf(u64));
+                self.needs_render = true;
+                woke = true;
+            }
+
             // Check POLL.IN before POLL.HUP so final buffered events are drained before closing.
             if ((pfd[0].revents & linux.POLL.IN) != 0) {
                 var tmp: [4096]u8 = undefined;
                 const n_opt = try recvBytesAndDrainFds(self.sock_fd, &tmp, true);
-                const n = n_opt orelse return false; // Spurious EAGAIN: do not close window.
+                const n = n_opt orelse return woke; // Spurious EAGAIN: do not close window.
                 if (n == 0) {
                     self.closed = true;
-                    return false;
+                    return woke;
                 }
                 try self.rx_buf.appendSlice(self.allocator, tmp[0..n]);
                 try self.processRxBuffer();
@@ -1327,9 +1386,9 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
 
             if ((pfd[0].revents & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL)) != 0) {
                 self.closed = true;
-                return false;
+                return woke;
             }
-            return false;
+            return woke;
         }
 
         fn processRxBuffer(self: *WaylandWindow) WaylandError!void {

@@ -21,6 +21,9 @@ pub const WindowConfig = struct {
     /// Dynamic chrome hit-test callback for `WM_NCHITTEST` interior points (logical coordinates).
     /// When null, all interior points default to `.client` (`HTCLIENT`).
     chrome_hit_test: ?ChromeHitTestCallback = null,
+    /// Optional shutdown hook invoked right after the Win32 message loop exits and while
+    /// the window's `WindowHandle` state is still alive on stack (join background threads here).
+    on_shutdown: ?*const fn (userdata: *anyopaque) void = null,
 };
 
 /// Callback invoked by the Win32 `GetMessageW` loop on input/resize/paint events.
@@ -276,6 +279,7 @@ const Win32Impl = struct {
     const WM_CAPTURECHANGED: UINT = 0x0215;
     const WM_MOUSELEAVE: UINT = 0x02A3;
     const WM_DPICHANGED: UINT = 0x02E0;
+    const WM_APP_WAKE: UINT = 0x8001;
 
     const CS_VREDRAW: UINT = 0x0001;
     const CS_HREDRAW: UINT = 0x0002;
@@ -1544,12 +1548,14 @@ const Win32Impl = struct {
         cursor_style: types.CursorStyle = .arrow,
         captured_buttons: u8 = 0,
         tracking_mouse_leave: bool = false,
+        closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
         const control_vtable = types.WindowControlVTable{
             .minimize = minimizeVTable,
             .toggle_maximize = toggleMaximizeVTable,
             .close = closeVTable,
             .set_cursor = setCursorVTable,
+            .request_redraw = requestRedrawVTable,
         };
 
         pub fn windowHandle(self: *WindowState) types.WindowHandle {
@@ -1581,6 +1587,13 @@ const Win32Impl = struct {
             if (changed) {
                 _ = SetCursor(LoadCursorW(null, cursorResourceId(style)));
             }
+        }
+
+        fn requestRedrawVTable(ptr: *anyopaque) void {
+            const self: *WindowState = @ptrCast(@alignCast(ptr));
+            if (self.closed.load(.acquire)) return;
+            // PostMessageW is thread-safe per Win32 spec and wakes GetMessageW from 0% idle sleep.
+            _ = PostMessageW(self.hwnd, WM_APP_WAKE, 0, 0);
         }
 
         fn recoverDevice(self: *WindowState) void {
@@ -2088,11 +2101,16 @@ const Win32Impl = struct {
                         return 1;
                     }
                 },
+                WM_APP_WAKE => {
+                    _ = InvalidateRect(hwnd, null, 0);
+                    return 0;
+                },
                 WM_CLOSE => {
                     _ = DestroyWindow(hwnd);
                     return 0;
                 },
                 WM_DESTROY => {
+                    s.closed.store(true, .release);
                     PostQuitMessage(0);
                     return 0;
                 },
@@ -2198,6 +2216,8 @@ const Win32Impl = struct {
             _ = TranslateMessage(&msg);
             _ = DispatchMessageW(&msg);
         }
+        state.closed.store(true, .release);
+        if (config.on_shutdown) |cb| cb(userdata);
     }
 
     pub fn getClipboardText(allocator: std.mem.Allocator) !?[]u8 {
