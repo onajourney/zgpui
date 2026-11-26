@@ -187,8 +187,10 @@ pub const EntityStore = struct {
             self.free_indices.pop().?
         else blk: {
             if (self.slots.items.len >= std.math.maxInt(u32)) return error.EntityTableFull;
+            try self.slots.ensureUnusedCapacity(self.allocator, 1);
+            try self.free_indices.ensureTotalCapacity(self.allocator, self.slots.items.len + 1);
             const new_idx: u32 = @intCast(self.slots.items.len);
-            try self.slots.append(self.allocator, .{ .generation = 1 });
+            self.slots.appendAssumeCapacity(.{ .generation = 1 });
             break :blk new_idx;
         };
 
@@ -284,7 +286,7 @@ pub const EntityStore = struct {
         if (slot.generation == 0) slot.generation = 1;
         self.live_count -= 1;
 
-        self.free_indices.append(self.allocator, raw.index) catch {};
+        self.free_indices.appendAssumeCapacity(raw.index);
 
         // Deactivate observers bound specifically to this entity so they do not leak.
         for (self.observers.items) |*obs| {

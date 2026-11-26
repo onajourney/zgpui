@@ -538,6 +538,80 @@ pub const LayoutTree = struct {
         return result;
     }
 
+    /// Measure a flex item's CSS Flexbox §4.5 content size suggestion along the parent's main axis,
+    /// ignoring the item's own specified `width` (for row) or `height` (for column).
+    fn measureContentMain(
+        self: *LayoutTree,
+        id: NodeId,
+        is_row: bool,
+        avail_w: ?f32,
+        avail_h: ?f32,
+        depth: u32,
+    ) f32 {
+        if (id == .none or depth >= MAX_LAYOUT_DEPTH) return 0.0;
+        const idx = @intFromEnum(id);
+        if (idx >= self.nodes.items.len) return 0.0;
+
+        const style = self.nodes.items[idx].style;
+        if (style.display == .none) return 0.0;
+        const measure = self.nodes.items[idx].measure;
+        const pad = sanitizeEdgesNonNeg(style.padding);
+        const border = sanitizeEdgesNonNeg(style.border_widths);
+        const pb_h = sanitizeDim(pad.horizontalTotal() + border.horizontalTotal());
+        const pb_v = sanitizeDim(pad.verticalTotal() + border.verticalTotal());
+        const pb_main = if (is_row) pb_h else pb_v;
+
+        if (self.nodes.items[idx].first_child == .none) {
+            const intrinsic = switch (measure) {
+                .none => Size.zero,
+                .intrinsic => |s| sanitizeSize(s),
+                .callback => |cb| blk: {
+                    const inner_aw = if (avail_w) |w| sanitizeDim(w - pb_h) else null;
+                    const inner_ah = if (avail_h) |h| sanitizeDim(h - pb_v) else null;
+                    break :blk sanitizeSize(cb.func(cb.ctx, null, null, inner_aw, inner_ah));
+                },
+            };
+            return sanitizeDim((if (is_row) intrinsic.width else intrinsic.height) + pb_main);
+        }
+
+        const c_is_row = (style.flex_direction == .row);
+        const gap = sanitizeDim(style.gap);
+        const inner_avail_w: ?f32 = if (avail_w) |w| sanitizeDim(w - pb_h) else null;
+        const inner_avail_h: ?f32 = if (avail_h) |h| sanitizeDim(h - pb_v) else null;
+
+        var main_sum: f32 = 0.0;
+        var cross_max: f32 = 0.0;
+        var flow_count: u32 = 0;
+
+        var child = self.nodes.items[idx].first_child;
+        while (child != .none) {
+            const c_idx = @intFromEnum(child);
+            const c_style = self.nodes.items[c_idx].style;
+            const next = self.nodes.items[c_idx].next_sibling;
+            if (c_style.display == .flex and c_style.position == .relative) {
+                const cm = sanitizeMargins(c_style.margin);
+                const gc_avail_w: ?f32 = if (inner_avail_w) |w| sanitizeDim(w - cm.horizontalTotal()) else null;
+                const gc_avail_h: ?f32 = if (inner_avail_h) |h| sanitizeDim(h - cm.verticalTotal()) else null;
+                const gc_size = self.measureNode(child, null, null, gc_avail_w, gc_avail_h, depth + 1);
+                if (c_is_row) {
+                    main_sum = sanitizeDim(main_sum + gc_size.width + cm.horizontalTotal());
+                    cross_max = @max(cross_max, sanitizeDim(gc_size.height + cm.verticalTotal()));
+                } else {
+                    main_sum = sanitizeDim(main_sum + gc_size.height + cm.verticalTotal());
+                    cross_max = @max(cross_max, sanitizeDim(gc_size.width + cm.horizontalTotal()));
+                }
+                flow_count += 1;
+            }
+            child = next;
+        }
+        if (flow_count > 1) {
+            main_sum = sanitizeDim(main_sum + gap * @as(f32, @floatFromInt(flow_count - 1)));
+        }
+
+        const content_extent = if (c_is_row == is_row) main_sum else cross_max;
+        return sanitizeDim(content_extent + pb_main);
+    }
+
     fn layoutNode(self: *LayoutTree, id: NodeId, origin: Point, final_size: Size, depth: u32) void {
         if (id == .none or depth >= MAX_LAYOUT_DEPTH) return;
         const idx = @intFromEnum(id);
@@ -608,31 +682,46 @@ pub const LayoutTree = struct {
 
                 const basis_opt = resolveLength(c_style.flex_basis, inner_main);
                 const style_main_opt = resolveLength(if (is_row) c_style.width else c_style.height, inner_main);
+                const c_avail_w = sanitizeDim(content_bounds.size.width - c_margin.horizontalTotal());
+                const c_avail_h = sanitizeDim(content_bounds.size.height - c_margin.verticalTotal());
                 const base_main: f32 = if (basis_opt) |b|
                     b
                 else if (style_main_opt) |m|
                     m
                 else blk: {
-                    const c_avail_w = sanitizeDim(content_bounds.size.width - c_margin.horizontalTotal());
-                    const c_avail_h = sanitizeDim(content_bounds.size.height - c_margin.verticalTotal());
                     const measured = self.measureNode(child, null, null, c_avail_w, c_avail_h, depth + 1);
                     break :blk if (is_row) measured.width else measured.height;
                 };
 
-                const hyp = clampDim(base_main, main_mm.min, main_mm.max);
+                // CSS Flexbox §4.5: Automatic minimum size for flex items with `min-main: auto`
+                // and `overflow: visible`, so content isn't crushed and `overflow: scroll` containers
+                // measure real child overflow cleanly.
+                var min_main = main_mm.min;
+                const min_len = if (is_row) c_style.min_width else c_style.min_height;
+                if (min_len == .auto and c_style.overflow == .visible) {
+                    const content_min = if (style_main_opt == null) blk: {
+                        const m = self.measureNode(child, null, null, c_avail_w, c_avail_h, depth + 1);
+                        break :blk if (is_row) m.width else m.height;
+                    } else self.measureContentMain(child, is_row, c_avail_w, c_avail_h, depth + 1);
+                    const auto_min = if (style_main_opt) |s| @min(s, content_min) else content_min;
+                    min_main = @max(min_main, @min(auto_min, main_mm.max));
+                }
+
+                const hyp = clampDim(base_main, min_main, main_mm.max);
                 const c_margin_main = if (is_row) c_margin.horizontalTotal() else c_margin.verticalTotal();
 
                 self.nodes.items[c_idx].flex_base = sanitizeDim(base_main);
                 self.nodes.items[c_idx].hypothetical_main = hyp;
                 self.nodes.items[c_idx].target_main = hyp;
-                self.nodes.items[c_idx].min_main_bound = main_mm.min;
+                self.nodes.items[c_idx].min_main_bound = min_main;
                 self.nodes.items[c_idx].max_main_bound = main_mm.max;
                 self.nodes.items[c_idx].frozen = false;
 
-                initial_main_sum = sanitizeDim(initial_main_sum + hyp + c_margin_main);
+                initial_main_sum += hyp + c_margin_main;
                 flow_count += 1;
                 child = next;
             }
+            initial_main_sum = sanitizeSigned(initial_main_sum);
         }
 
         // Pass 2: Resolve flexible lengths (CSS Flexbox grow/shrink with min/max freezing).
@@ -701,7 +790,15 @@ pub const LayoutTree = struct {
 
                 if (unfrozen_count == 0) break;
 
-                const rem_free = inner_main - used_frozen - used_unfrozen_base;
+                var rem_free = inner_main - used_frozen - used_unfrozen_base;
+                // CSS Flexbox §9.7 Step 4c: Scale free space when sum of unfrozen flex factors < 1.
+                const sum_flex_factors = if (growing) sum_weights else sum_raw_shrink;
+                if (sum_flex_factors > 0.0 and sum_flex_factors < 1.0) {
+                    const scaled = initial_free * sum_flex_factors;
+                    if (@abs(scaled) < @abs(rem_free)) {
+                        rem_free = scaled;
+                    }
+                }
                 const use_raw_shrink = (!growing and sum_weights <= 1e-6);
                 const effective_weights = if (use_raw_shrink) sum_raw_shrink else sum_weights;
                 if (effective_weights <= 1e-6) {
@@ -821,17 +918,19 @@ pub const LayoutTree = struct {
                     };
 
                     self.nodes.items[c_idx].cross_size = resolved_cross;
-                    used_main_total = sanitizeDim(used_main_total + t_main + cm_main);
+                    used_main_total += t_main + cm_main;
                     max_cross_extent = @max(max_cross_extent, sanitizeDim(resolved_cross + cm_cross));
                 }
                 child = next;
             }
+            used_main_total = sanitizeSigned(used_main_total);
         }
 
+        const content_main = sanitizeDim(used_main_total);
         self.nodes.items[idx].computed.content_size = if (is_row)
-            .{ .width = used_main_total, .height = max_cross_extent }
+            .{ .width = content_main, .height = max_cross_extent }
         else
-            .{ .width = max_cross_extent, .height = used_main_total };
+            .{ .width = max_cross_extent, .height = content_main };
 
         // Pass 4: Position normal-flow children along main & cross axes and recurse.
         const leftover_main = @max(0.0, inner_main - used_main_total);

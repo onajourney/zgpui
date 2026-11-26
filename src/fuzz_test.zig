@@ -859,6 +859,7 @@ test "fuzz: GlyphAtlas 64x64 exhaustion chaos with 300 distinct glyphs via TextS
         .mono_height = 64,
         .poly_width = 64,
         .poly_height = 64,
+        .allow_grow = false,
     });
     defer ts.deinit();
 
@@ -875,12 +876,20 @@ test "fuzz: GlyphAtlas 64x64 exhaustion chaos with 300 distinct glyphs via TextS
     // Hammer with 300 distinct Unicode codepoints (ASCII + Latin-1 + Greek/Cyrillic/Box)
     var utf8_buf: [4]u8 = undefined;
     for (0..300) |i| {
+        ts.beginFrame();
         const cp: u21 = @intCast(0x21 + i);
         const n = std.unicode.utf8Encode(cp, &utf8_buf) catch continue;
         sc.clear();
         const sz = try ts.paintLine(&sc, .{ .x = 4, .y = 4 }, mask, utf8_buf[0..n], .mono, 14.0, types.Rgba.white);
         try std.testing.expect(std.math.isFinite(sz.width) and sz.width > 0);
         try sc.finish();
+
+        if (ts.needsRedrawAfterOverflow()) {
+            ts.beginFrame();
+            sc.clear();
+            _ = try ts.paintLine(&sc, .{ .x = 4, .y = 4 }, mask, utf8_buf[0..n], .mono, 14.0, types.Rgba.white);
+            try sc.finish();
+        }
 
         const cur_gen = ts.atlas.stats().mono_generation;
         if (cur_gen > last_gen) {
@@ -893,19 +902,26 @@ test "fuzz: GlyphAtlas 64x64 exhaustion chaos with 300 distinct glyphs via TextS
     try std.testing.expect(ts.atlas.stats().mono_overflows >= 3);
 
     // Re-rasterize an early glyph ('A') after multiple overflows and verify it succeeds cleanly!
+    ts.beginFrame();
     sc.clear();
     const after_sz = try ts.paintLine(&sc, .{ .x = 4, .y = 4 }, mask, "ABC", .mono, 14.0, types.Rgba.white);
     try std.testing.expect(after_sz.width > 10.0);
     try sc.finish();
     try std.testing.expectEqual(@as(usize, 3), sc.stats().monochrome_sprites);
 
-    // Also hammer polychrome atlas with icons across overflows
+    // Also hammer polychrome atlas with icons across overflows (frame-boundary reset)
     const all_icons = [_]atlas_mod.BuiltinIcon{
         .brand, .file, .folder, .folder_open, .search, .bug, .terminal, .check, .close, .chevron_right, .chevron_down, .sun, .moon,
     };
     for (0..30) |i| {
+        ts.beginFrame();
         const icon = all_icons[i % all_icons.len];
-        const tile = try ts.atlas.insertPolychromeIcon(icon, 24);
+        var tile = try ts.atlas.insertPolychromeIcon(icon, 24);
+        if (tile.width == 0 and ts.needsRedrawAfterOverflow()) {
+            ts.beginFrame();
+            tile = try ts.atlas.insertPolychromeIcon(icon, 24);
+        }
+        try std.testing.expect(tile.width > 0 and tile.height > 0);
         try std.testing.expect(tile.x + tile.width <= 64);
         try std.testing.expect(tile.y + tile.height <= 64);
     }
@@ -1187,4 +1203,546 @@ test "fuzz: Window HiDPI 2x scale resizes GPU backend to physical pixels without
     _ = try win.dispatchInput(.{ .resize = .{ .size = .{ .width = 200, .height = 100 }, .scale_factor = 1.5 } });
     try std.testing.expectEqual(@as(u32, 300), soft.width);
     try std.testing.expectEqual(@as(u32, 150), soft.height);
+}
+
+// =============================================================================
+// 8. v0.1.1 Hardening Regression Suite (Core, Overlay, Hitbox, Editor, Atlas)
+// =============================================================================
+
+test "fuzz: nested AnchoredOverlay stress (20 nested overlays + 32 top-level growth -> 0 UAF, all laid out & painted)" {
+    const alloc = std.testing.allocator;
+
+    // Part A: 20 nested AnchoredOverlays inside each other's content
+    {
+        var app = try test_platform.TestWindow.init(alloc, 800, 600);
+        defer app.deinit();
+
+        const State = struct {
+            clicks: usize = 0,
+            last_id: u64 = 0,
+
+            fn onClick(raw_ctx: ?*anyopaque, ev: window_mod.ClickEvent, _: *window_mod.Window) void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+                self.clicks += 1;
+                self.last_id = ev.element_id;
+            }
+
+            fn build(self: *@This(), win: *window_mod.Window) !element_mod.Div {
+                var inner: ?*element_mod.Element = null;
+                var level: usize = 20;
+                while (level > 0) {
+                    level -= 1;
+                    const side: f32 = 240.0 - @as(f32, @floatFromInt(level)) * 8.0;
+                    var card = (try win.div())
+                        .id(5000 + level)
+                        .w(side)
+                        .h(side)
+                        .bg(types.Rgba.fromHex(0x232A35))
+                        .onClick(self, onClick);
+                    if (inner) |child_ov| {
+                        _ = card.child(child_ov);
+                    }
+                    const ov = (try win.overlay())
+                        .zIndex(@intCast(100 + level))
+                        .centered()
+                        .child(card);
+                    inner = ov.intoElement();
+                }
+                return (try win.div()).wFull().hFull().bg(types.Rgba.fromHex(0x14171D)).child(inner.?);
+            }
+        };
+
+        var st = State{};
+        try app.renderFrame(&st, State.build);
+        // Root quad + all 20 nested overlay cards must be laid out & painted
+        try std.testing.expect(app.sceneStats().quads >= 21);
+
+        try app.clickAt(400, 300);
+        try std.testing.expectEqual(@as(usize, 1), st.clicks);
+        try std.testing.expectEqual(@as(u64, 5019), st.last_id);
+    }
+
+    // Part B: 32 top-level overlays + nested overlay inside overlay #0 (forces ArrayList growth mid-iteration)
+    {
+        var app = try test_platform.TestWindow.init(alloc, 800, 600);
+        defer app.deinit();
+
+        const State = struct {
+            nested_clicks: usize = 0,
+
+            fn onNested(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+                self.nested_clicks += 1;
+            }
+
+            fn build(self: *@This(), win: *window_mod.Window) !element_mod.Div {
+                var root = (try win.div()).wFull().hFull().bg(types.Rgba.fromHex(0x14171D));
+
+                const nested_card = (try win.div())
+                    .id(6000)
+                    .w(90)
+                    .h(90)
+                    .bg(types.Rgba.fromHex(0x61AFEF))
+                    .onClick(self, onNested);
+                const nested_ov = (try win.overlay()).zIndex(500).centered().child(nested_card);
+
+                const outer_card = (try win.div()).w(160).h(160).bg(types.Rgba.fromHex(0x232A35)).child(nested_ov);
+                _ = root.child((try win.overlay()).zIndex(10).centered().child(outer_card));
+
+                for (1..32) |i| {
+                    const small = (try win.div()).w(20).h(20).bg(types.Rgba.fromHex(0x2B3341));
+                    _ = root.child((try win.overlay()).zIndex(@intCast(20 + i)).atPoint(.{ .x = 4, .y = 4 }).child(small));
+                }
+                return root;
+            }
+        };
+
+        var st = State{};
+        try app.renderFrame(&st, State.build);
+        try std.testing.expect(app.sceneStats().quads >= 34);
+        try app.clickAt(400, 300);
+        try std.testing.expectEqual(@as(usize, 1), st.nested_clicks);
+    }
+}
+
+test "fuzz: frame-arena hitbox callback ctx survives endFrame() into dispatchInput() (0 UAF)" {
+    const alloc = std.testing.allocator;
+    var app = try test_platform.TestWindow.init(alloc, 640, 480);
+    defer app.deinit();
+
+    const MAGIC: u64 = 0xCAFE_BABE_1234_5678;
+
+    const ArenaClickCtx = struct {
+        magic: u64,
+        hits: *usize,
+        magic_ok: *bool,
+    };
+
+    const State = struct {
+        hits: usize = 0,
+        magic_ok: bool = false,
+
+        fn onArenaClick(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+            const ctx: *ArenaClickCtx = @ptrCast(@alignCast(raw_ctx.?));
+            if (ctx.magic == MAGIC) {
+                ctx.magic_ok.* = true;
+            }
+            ctx.hits.* += 1;
+        }
+
+        fn build(self: *@This(), win: *window_mod.Window) !element_mod.Div {
+            // Allocate >48 KiB in the frame arena to force multi-chunk growth past the 32 KiB pre-heat.
+            const scratch = try win.frameAllocator().alloc(u8, 48 * 1024);
+            @memset(scratch, 0xAA);
+
+            // Allocate callback ctx directly inside the frame arena.
+            const click_ctx = try win.frameAllocator().create(ArenaClickCtx);
+            click_ctx.* = .{
+                .magic = MAGIC,
+                .hits = &self.hits,
+                .magic_ok = &self.magic_ok,
+            };
+
+            return (try win.div())
+                .id(7001)
+                .wFull()
+                .hFull()
+                .bg(types.Rgba.fromHex(0x14171D))
+                .onClick(click_ctx, onArenaClick);
+        }
+    };
+
+    var st = State{};
+    for (0..5) |i| {
+        st.magic_ok = false;
+        try app.renderFrame(&st, State.build);
+        // Dispatch after renderFrame/endFrame completes — arena ctx must still be alive & intact!
+        try app.clickAt(120, 120);
+        try std.testing.expect(st.magic_ok);
+        try std.testing.expectEqual(i + 1, st.hits);
+    }
+}
+
+test "fuzz: stable element_id click survives tree reorder & mismatched press/release never misfires" {
+    const alloc = std.testing.allocator;
+    var app = try test_platform.TestWindow.init(alloc, 640, 480);
+    defer app.deinit();
+
+    const ClickState = struct {
+        show_chip: bool = false,
+        chip_clicks: usize = 0,
+        a_clicks: usize = 0,
+        b_clicks: usize = 0,
+
+        fn onChip(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            self.chip_clicks += 1;
+        }
+        fn onA(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            self.a_clicks += 1;
+        }
+        fn onB(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            self.b_clicks += 1;
+        }
+
+        fn build(self: *@This(), win: *window_mod.Window) !element_mod.Div {
+            var root = (try win.div()).wFull().hFull().bg(types.Rgba.fromHex(0x14171D));
+            if (self.show_chip) {
+                _ = root.child((try win.div()).id(100).absolute().left(0).top(0).w(40).h(40).bg(types.Rgba.fromHex(0x98C379)).onClick(self, onChip));
+            }
+            _ = root.child((try win.div()).id(101).absolute().left(0).top(100).w(100).h(40).bg(types.Rgba.fromHex(0x61AFEF)).onClick(self, onA));
+            _ = root.child((try win.div()).id(102).absolute().left(0).top(200).w(100).h(40).bg(types.Rgba.fromHex(0xC678DD)).onClick(self, onB));
+            return root;
+        }
+    };
+
+    // Case A: press B -> re-render with Chip inserted before A/B -> release on B -> B still fires!
+    {
+        var st = ClickState{};
+        try app.renderFrame(&st, ClickState.build);
+        _ = try app.window.dispatchInput(.{ .mouse_down = .{ .pos = .{ .x = 50, .y = 220 }, .button = .left } });
+        st.show_chip = true;
+        try app.renderFrame(&st, ClickState.build);
+        _ = try app.window.dispatchInput(.{ .mouse_up = .{ .pos = .{ .x = 50, .y = 220 }, .button = .left } });
+        try std.testing.expectEqual(@as(usize, 1), st.b_clicks);
+        try std.testing.expectEqual(@as(usize, 0), st.a_clicks);
+        try std.testing.expectEqual(@as(usize, 0), st.chip_clicks);
+    }
+
+    // Case B: press B (old HitboxId 2) -> re-render with Chip inserted (A now gets HitboxId 2!) -> release on A -> NEVER misfires A!
+    {
+        var st = ClickState{};
+        try app.renderFrame(&st, ClickState.build);
+        _ = try app.window.dispatchInput(.{ .mouse_down = .{ .pos = .{ .x = 50, .y = 220 }, .button = .left } });
+        st.show_chip = true;
+        try app.renderFrame(&st, ClickState.build);
+        _ = try app.window.dispatchInput(.{ .mouse_up = .{ .pos = .{ .x = 50, .y = 120 }, .button = .left } });
+        try std.testing.expectEqual(@as(usize, 0), st.a_clicks);
+        try std.testing.expectEqual(@as(usize, 0), st.b_clicks);
+        try std.testing.expectEqual(@as(usize, 0), st.chip_clicks);
+    }
+
+    // Case C: hover A -> re-render with X inserted before A -> move inside A -> X never receives spurious hover-leave!
+    {
+        const HoverState = struct {
+            show_x: bool = false,
+            x_enters: usize = 0,
+            x_leaves: usize = 0,
+            a_enters: usize = 0,
+            a_leaves: usize = 0,
+
+            fn onX(raw_ctx: ?*anyopaque, ev: window_mod.HoverEvent, _: *window_mod.Window) void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+                if (ev.hovered) self.x_enters += 1 else self.x_leaves += 1;
+            }
+            fn onA(raw_ctx: ?*anyopaque, ev: window_mod.HoverEvent, _: *window_mod.Window) void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+                if (ev.hovered) self.a_enters += 1 else self.a_leaves += 1;
+            }
+
+            fn build(self: *@This(), win: *window_mod.Window) !element_mod.Div {
+                var root = (try win.div()).wFull().hFull().bg(types.Rgba.fromHex(0x14171D));
+                if (self.show_x) {
+                    _ = root.child((try win.div()).id(300).absolute().left(0).top(0).w(40).h(40).onHover(self, onX));
+                }
+                _ = root.child((try win.div()).id(301).absolute().left(0).top(100).w(100).h(40).onHover(self, onA));
+                return root;
+            }
+        };
+
+        var hs = HoverState{};
+        try app.renderFrame(&hs, HoverState.build);
+        try app.moveTo(50, 120);
+        try std.testing.expectEqual(@as(usize, 1), hs.a_enters);
+
+        hs.show_x = true;
+        try app.renderFrame(&hs, HoverState.build);
+        try app.moveTo(55, 120);
+        try std.testing.expectEqual(@as(usize, 0), hs.x_enters);
+        try std.testing.expectEqual(@as(usize, 0), hs.x_leaves);
+    }
+}
+
+test "fuzz: stacked modal overlays (z=100, z=101) block click-through cleanly & zIndex(maxInt) never panics" {
+    const alloc = std.testing.allocator;
+    var app = try test_platform.TestWindow.init(alloc, 800, 600);
+    defer app.deinit();
+
+    // Part A: Modal A (z=100) centered card vs Modal B (z=101) backdrop + small top card
+    {
+        const State = struct {
+            lower_card_clicks: usize = 0,
+            upper_backdrop_clicks: usize = 0,
+            upper_card_clicks: usize = 0,
+
+            fn onLower(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+                self.lower_card_clicks += 1;
+            }
+            fn onUpperBackdrop(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+                self.upper_backdrop_clicks += 1;
+            }
+            fn onUpperCard(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+                self.upper_card_clicks += 1;
+            }
+
+            fn build(self: *@This(), win: *window_mod.Window) !element_mod.Div {
+                var root = (try win.div()).wFull().hFull().bg(types.Rgba.fromHex(0x14171D));
+
+                const lower_card = (try win.div())
+                    .id(8001)
+                    .w(240)
+                    .h(240)
+                    .bg(types.Rgba.fromHex(0x232A35))
+                    .onClick(self, onLower);
+                _ = root.child((try win.overlay())
+                    .zIndex(100)
+                    .backdrop(types.Rgba.fromHexAlpha(0x000000, 0.5))
+                    .centered()
+                    .child(lower_card));
+
+                const upper_card = (try win.div())
+                    .id(8002)
+                    .w(120)
+                    .h(40)
+                    .bg(types.Rgba.fromHex(0x61AFEF))
+                    .onClick(self, onUpperCard);
+                _ = root.child((try win.overlay())
+                    .zIndex(101)
+                    .backdrop(types.Rgba.fromHexAlpha(0x000000, 0.5))
+                    .topCenter(10)
+                    .onBackdropClick(self, onUpperBackdrop)
+                    .child(upper_card));
+
+                return root;
+            }
+        };
+
+        var st = State{};
+        try app.renderFrame(&st, State.build);
+        // Center (400, 300) is over lower_card AND under upper modal's backdrop -> upper backdrop MUST win!
+        try app.clickAt(400, 300);
+        try std.testing.expectEqual(@as(usize, 0), st.lower_card_clicks);
+        try std.testing.expectEqual(@as(usize, 1), st.upper_backdrop_clicks);
+        try std.testing.expectEqual(@as(usize, 0), st.upper_card_clicks);
+    }
+
+    // Part B: zIndex(maxInt(i32)) must never overflow/panic
+    {
+        const MaxZState = struct {
+            clicks: usize = 0,
+            fn onClick(raw_ctx: ?*anyopaque, _: window_mod.ClickEvent, _: *window_mod.Window) void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+                self.clicks += 1;
+            }
+            fn build(self: *@This(), win: *window_mod.Window) !element_mod.Div {
+                const card = (try win.div()).id(8003).w(120).h(80).bg(types.Rgba.fromHex(0x98C379)).onClick(self, onClick);
+                return (try win.div())
+                    .wFull()
+                    .hFull()
+                    .child((try win.overlay())
+                    .zIndex(std.math.maxInt(i32))
+                    .backdrop(types.Rgba.fromHexAlpha(0x000000, 0.4))
+                    .centered()
+                    .child(card));
+            }
+        };
+
+        var st = MaxZState{};
+        try app.renderFrame(&st, MaxZState.build);
+        try app.clickAt(400, 300);
+        try std.testing.expectEqual(@as(usize, 1), st.clicks);
+    }
+}
+
+test "fuzz: TextEditor delta undo/redo restores diagnostic offsets cleanly & uses O(edit) memory" {
+    const alloc = std.testing.allocator;
+
+    // Part A: Diagnostic span restoration across insert/delete -> undo -> redo
+    {
+        var ed = editor_mod.TextEditor.init(alloc);
+        defer ed.deinit();
+
+        try ed.setText("abc def ghi");
+        try ed.addDiagnostic(.{ .start_byte = 4, .end_byte = 7, .message = "target" });
+
+        // Insert before diagnostic -> shifts [4, 7] to [10, 13]
+        ed.setCursor(0, false);
+        try ed.insertText("XYZ123");
+        try std.testing.expectEqual(@as(usize, 10), ed.diagnosticsSlice()[0].start_byte);
+        try std.testing.expectEqual(@as(usize, 13), ed.diagnosticsSlice()[0].end_byte);
+
+        // Undo -> restores text AND exact [4, 7] diagnostic bounds
+        try std.testing.expect(try ed.undo());
+        try std.testing.expectEqualStrings("abc def ghi", ed.text());
+        try std.testing.expectEqual(@as(usize, 4), ed.diagnosticsSlice()[0].start_byte);
+        try std.testing.expectEqual(@as(usize, 7), ed.diagnosticsSlice()[0].end_byte);
+
+        // Redo -> shifts back to [10, 13]
+        try std.testing.expect(try ed.redo());
+        try std.testing.expectEqualStrings("XYZ123abc def ghi", ed.text());
+        try std.testing.expectEqual(@as(usize, 10), ed.diagnosticsSlice()[0].start_byte);
+        try std.testing.expectEqual(@as(usize, 13), ed.diagnosticsSlice()[0].end_byte);
+
+        // Delete selection before diagnostic -> shifts [10, 13] to [7, 10], undo restores [10, 13]
+        ed.setCursor(0, false);
+        ed.setCursor(3, true);
+        try std.testing.expect(try ed.deleteSelection());
+        try std.testing.expectEqual(@as(usize, 7), ed.diagnosticsSlice()[0].start_byte);
+        try std.testing.expectEqual(@as(usize, 10), ed.diagnosticsSlice()[0].end_byte);
+
+        try std.testing.expect(try ed.undo());
+        try std.testing.expectEqualStrings("XYZ123abc def ghi", ed.text());
+        try std.testing.expectEqual(@as(usize, 10), ed.diagnosticsSlice()[0].start_byte);
+        try std.testing.expectEqual(@as(usize, 13), ed.diagnosticsSlice()[0].end_byte);
+    }
+
+    // Part B: O(edit) memory proof on 256 KiB buffer x 64 distinct edits
+    {
+        const BUF_LEN: usize = 256 * 1024;
+        const raw = try alloc.alloc(u8, BUF_LEN + 4096);
+        defer alloc.free(raw);
+        @memset(raw, 'a');
+
+        var ca = CountingAllocator.init(alloc);
+        var ed = editor_mod.TextEditor.init(ca.allocator());
+        defer ed.deinit();
+
+        // Pre-reserve ed.buf headroom so edits isolate undo-history allocations.
+        try ed.setText(raw);
+        try ed.setText(raw[0..BUF_LEN]);
+
+        ca.resetCounters();
+        for (0..64) |i| {
+            ed.setCursor(i * 2048, false);
+            try ed.insertText("!\n");
+        }
+        // Delta undo must use KB-scale memory (far under 64 KiB, vs 16 MiB for full-buffer snapshots!)
+        try std.testing.expect(ca.bytes_allocated < 64 * 1024);
+        try std.testing.expect(ed.undoHistoryBytes() < 16 * 1024);
+
+        var undone: usize = 0;
+        while (try ed.undo()) : (undone += 1) {}
+        try std.testing.expectEqual(@as(usize, 64), undone);
+        try std.testing.expectEqualSlices(u8, raw[0..BUF_LEN], ed.text());
+
+        var redone: usize = 0;
+        while (try ed.redo()) : (redone += 1) {}
+        try std.testing.expectEqual(@as(usize, 64), redone);
+        try std.testing.expectEqual(BUF_LEN + 128, ed.len());
+    }
+}
+
+fn snapshotTilePixels(
+    allocator: std.mem.Allocator,
+    pixels: []const u8,
+    atlas_w: u32,
+    tile: types.AtlasTile,
+) ![]u8 {
+    const out = try allocator.alloc(u8, @as(usize, tile.width) * @as(usize, tile.height));
+    for (0..tile.height) |row| {
+        const src_off = (@as(usize, tile.y) + row) * @as(usize, atlas_w) + @as(usize, tile.x);
+        const dst_off = row * @as(usize, tile.width);
+        @memcpy(out[dst_off .. dst_off + tile.width], pixels[src_off .. src_off + tile.width]);
+    }
+    return out;
+}
+
+test "fuzz: mid-frame GlyphAtlas overflow growth and fixed-cap deferral never corrupt earlier Scene sprites" {
+    const alloc = std.testing.allocator;
+    const mask = scene_mod.ContentMask{ .bounds = types.Bounds.init(0, 0, 800, 600) };
+    const burst = "CDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}";
+
+    // Part A: Growable atlas (default allow_grow=true) starting at 64x64 grows in place with 0 pixel corruption & 0 gen bump!
+    {
+        var ts = try text_mod.TextSystem.initWithAtlasConfig(alloc, .{
+            .mono_width = 64,
+            .mono_height = 64,
+            .mono_max_width = 512,
+            .mono_max_height = 512,
+            .allow_grow = true,
+        });
+        defer ts.deinit();
+
+        var sc = scene_mod.Scene.init(alloc);
+        defer sc.deinit();
+
+        _ = try ts.paintLine(&sc, .{ .x = 4, .y = 4 }, mask, "AB", .mono, 14.0, types.Rgba.white);
+        try std.testing.expectEqual(@as(usize, 2), sc.monochrome_sprites.items.len);
+        const first_tile = sc.monochrome_sprites.items[0].tile;
+        const second_tile = sc.monochrome_sprites.items[1].tile;
+        const gen_before = ts.atlas.stats().mono_generation;
+
+        const snap_a = try snapshotTilePixels(alloc, ts.atlas.mono.pixels, ts.atlas.mono.width, first_tile);
+        defer alloc.free(snap_a);
+        const snap_b = try snapshotTilePixels(alloc, ts.atlas.mono.pixels, ts.atlas.mono.width, second_tile);
+        defer alloc.free(snap_b);
+
+        // Same frame: burst 78 distinct glyphs past 64x64 capacity -> grows in place!
+        _ = try ts.paintLine(&sc, .{ .x = 4, .y = 24 }, mask, burst, .mono, 14.0, types.Rgba.white);
+        try sc.finish();
+
+        const st = ts.atlas.stats();
+        try std.testing.expect(st.mono_height > 64 or st.mono_width > 64);
+        try std.testing.expectEqual(gen_before, st.mono_generation);
+        try std.testing.expect(!ts.needsRedrawAfterOverflow());
+
+        const after_a = try snapshotTilePixels(alloc, ts.atlas.mono.pixels, ts.atlas.mono.width, first_tile);
+        defer alloc.free(after_a);
+        const after_b = try snapshotTilePixels(alloc, ts.atlas.mono.pixels, ts.atlas.mono.width, second_tile);
+        defer alloc.free(after_b);
+        try std.testing.expectEqualSlices(u8, snap_a, after_a);
+        try std.testing.expectEqualSlices(u8, snap_b, after_b);
+    }
+
+    // Part B: Fixed-cap atlas (allow_grow=false, 64x64) defers reset to beginFrame() so earlier sprites stay 100% intact mid-frame!
+    {
+        var ts = try text_mod.TextSystem.initWithAtlasConfig(alloc, .{
+            .mono_width = 64,
+            .mono_height = 64,
+            .allow_grow = false,
+        });
+        defer ts.deinit();
+
+        var sc = scene_mod.Scene.init(alloc);
+        defer sc.deinit();
+
+        _ = try ts.paintLine(&sc, .{ .x = 4, .y = 4 }, mask, "AB", .mono, 14.0, types.Rgba.white);
+        try std.testing.expectEqual(@as(usize, 2), sc.monochrome_sprites.items.len);
+        const first_tile = sc.monochrome_sprites.items[0].tile;
+        const second_tile = sc.monochrome_sprites.items[1].tile;
+        const gen_before = ts.atlas.stats().mono_generation;
+
+        const snap_a = try snapshotTilePixels(alloc, ts.atlas.mono.pixels, ts.atlas.mono.width, first_tile);
+        defer alloc.free(snap_a);
+        const snap_b = try snapshotTilePixels(alloc, ts.atlas.mono.pixels, ts.atlas.mono.width, second_tile);
+        defer alloc.free(snap_b);
+
+        // Same frame: overflow fixed 64x64 atlas -> MUST NOT wipe/corrupt earlier tiles mid-frame!
+        _ = try ts.paintLine(&sc, .{ .x = 4, .y = 24 }, mask, burst, .mono, 14.0, types.Rgba.white);
+        try sc.finish();
+
+        try std.testing.expectEqual(gen_before, ts.atlas.stats().mono_generation);
+        try std.testing.expect(ts.needsRedrawAfterOverflow());
+
+        const after_a = try snapshotTilePixels(alloc, ts.atlas.mono.pixels, ts.atlas.mono.width, first_tile);
+        defer alloc.free(after_a);
+        const after_b = try snapshotTilePixels(alloc, ts.atlas.mono.pixels, ts.atlas.mono.width, second_tile);
+        defer alloc.free(after_b);
+        try std.testing.expectEqualSlices(u8, snap_a, after_a);
+        try std.testing.expectEqualSlices(u8, snap_b, after_b);
+
+        // Next frame boundary executes the deferred reset cleanly and re-rasterization succeeds.
+        ts.beginFrame();
+        try std.testing.expectEqual(gen_before + 1, ts.atlas.stats().mono_generation);
+        try std.testing.expect(!ts.needsRedrawAfterOverflow());
+        sc.clear();
+        _ = try ts.paintLine(&sc, .{ .x = 4, .y = 4 }, mask, "AB", .mono, 14.0, types.Rgba.white);
+        try sc.finish();
+        try std.testing.expectEqual(@as(usize, 2), sc.stats().monochrome_sprites);
+    }
 }

@@ -30,8 +30,15 @@ pub const FocusHandleOptions = struct {
     tab_index: i32 = 0,
 };
 
+const FOCUS_INDEX_BITS: u5 = 22;
+const FOCUS_GEN_BITS: u5 = 10;
+const FOCUS_INDEX_MASK: u32 = (@as(u32, 1) << FOCUS_INDEX_BITS) - 1;
+const FOCUS_MAX_GEN: u32 = (@as(u32, 1) << FOCUS_GEN_BITS) - 1;
+
 const FocusNode = struct {
     id: FocusId,
+    generation: u32 = 1,
+    creation_order: u64 = 0,
     parent: FocusId = .none,
     context: ?[]u8 = null,
     tab_stop: bool = true,
@@ -43,6 +50,8 @@ const FocusNode = struct {
 pub const FocusTree = struct {
     allocator: std.mem.Allocator,
     nodes: std.ArrayList(FocusNode) = .empty,
+    free_indices: std.ArrayList(u32) = .empty,
+    next_creation_order: u64 = 1,
     focused: FocusId = .none,
 
     pub fn init(allocator: std.mem.Allocator) FocusTree {
@@ -57,28 +66,37 @@ pub const FocusTree = struct {
             }
         }
         self.nodes.deinit(self.allocator);
+        self.free_indices.deinit(self.allocator);
         self.focused = .none;
     }
 
-    fn indexOf(id: FocusId) ?usize {
+    fn packId(idx: u32, generation: u32) FocusId {
+        return @enumFromInt((generation << FOCUS_INDEX_BITS) | (idx & FOCUS_INDEX_MASK));
+    }
+
+    fn unpackIndex(id: FocusId) ?usize {
         const raw = @intFromEnum(id);
         if (raw == 0) return null;
-        return raw - 1;
+        return raw & FOCUS_INDEX_MASK;
+    }
+
+    fn unpackGeneration(id: FocusId) u32 {
+        return @intFromEnum(id) >> FOCUS_INDEX_BITS;
     }
 
     fn getNodeConst(self: *const FocusTree, id: FocusId) ?*const FocusNode {
-        const idx = indexOf(id) orelse return null;
+        const idx = unpackIndex(id) orelse return null;
         if (idx >= self.nodes.items.len) return null;
         const node = &self.nodes.items[idx];
-        if (!node.alive) return null;
+        if (!node.alive or node.generation != unpackGeneration(id)) return null;
         return node;
     }
 
     fn getNodeMut(self: *FocusTree, id: FocusId) ?*FocusNode {
-        const idx = indexOf(id) orelse return null;
+        const idx = unpackIndex(id) orelse return null;
         if (idx >= self.nodes.items.len) return null;
         const node = &self.nodes.items[idx];
-        if (!node.alive) return null;
+        if (!node.alive or node.generation != unpackGeneration(id)) return null;
         return node;
     }
 
@@ -89,19 +107,45 @@ pub const FocusTree = struct {
 
     /// Create a focus handle with optional parent, keymap context, and tab-order settings.
     pub fn createHandleWithOptions(self: *FocusTree, opts: FocusHandleOptions) !FocusId {
-        const raw_id: u32 = @intCast(self.nodes.items.len + 1);
-        const id: FocusId = @enumFromInt(raw_id);
         const owned_ctx: ?[]u8 = if (opts.context) |c| try self.allocator.dupe(u8, c) else null;
         errdefer if (owned_ctx) |c| self.allocator.free(c);
 
-        try self.nodes.append(self.allocator, .{
-            .id = id,
-            .parent = .none,
-            .context = owned_ctx,
-            .tab_stop = opts.tab_stop,
-            .tab_index = opts.tab_index,
-            .alive = true,
-        });
+        const order = self.next_creation_order;
+        self.next_creation_order +%= 1;
+
+        var id: FocusId = .none;
+        if (self.free_indices.items.len > 0) {
+            const idx = self.free_indices.pop().?;
+            const node = &self.nodes.items[idx];
+            if (node.generation == 0 or node.generation > FOCUS_MAX_GEN) node.generation = 1;
+            id = packId(idx, node.generation);
+            node.* = .{
+                .id = id,
+                .generation = node.generation,
+                .creation_order = order,
+                .parent = .none,
+                .context = owned_ctx,
+                .tab_stop = opts.tab_stop,
+                .tab_index = opts.tab_index,
+                .alive = true,
+            };
+        } else {
+            if (self.nodes.items.len > FOCUS_INDEX_MASK) return error.FocusTreeFull;
+            try self.nodes.ensureUnusedCapacity(self.allocator, 1);
+            try self.free_indices.ensureTotalCapacity(self.allocator, self.nodes.items.len + 1);
+            const idx: u32 = @intCast(self.nodes.items.len);
+            id = packId(idx, 1);
+            self.nodes.appendAssumeCapacity(.{
+                .id = id,
+                .generation = 1,
+                .creation_order = order,
+                .parent = .none,
+                .context = owned_ctx,
+                .tab_stop = opts.tab_stop,
+                .tab_index = opts.tab_index,
+                .alive = true,
+            });
+        }
 
         if (opts.parent != .none) {
             _ = self.setParent(id, opts.parent);
@@ -109,8 +153,9 @@ pub const FocusTree = struct {
         return id;
     }
 
-    /// Destroy a focus handle, detaching its children and clearing focus if needed.
+    /// Destroy a focus handle, detaching its children, clearing focus if needed, and recycling its slot.
     pub fn destroyHandle(self: *FocusTree, id: FocusId) void {
+        const idx = unpackIndex(id) orelse return;
         const node = self.getNodeMut(id) orelse return;
         if (self.isWithinFocused(id)) {
             self.focused = node.parent;
@@ -121,6 +166,8 @@ pub const FocusTree = struct {
         }
         node.alive = false;
         node.parent = .none;
+        node.generation = if (node.generation >= FOCUS_MAX_GEN) 1 else node.generation + 1;
+        self.free_indices.appendAssumeCapacity(@intCast(idx));
 
         for (self.nodes.items) |*other| {
             if (other.alive and other.parent == id) {
@@ -236,7 +283,14 @@ pub const FocusTree = struct {
 
     fn tabOrderLess(a: *const FocusNode, b: *const FocusNode) bool {
         if (a.tab_index != b.tab_index) return a.tab_index < b.tab_index;
-        return @intFromEnum(a.id) < @intFromEnum(b.id);
+        return a.creation_order < b.creation_order;
+    }
+
+    fn isInAllowed(allowed: []const FocusId, id: FocusId) bool {
+        for (allowed) |a| {
+            if (a == id) return true;
+        }
+        return false;
     }
 
     /// Advance focus to the next tab stop (wrapping to first). 0 heap allocations.
@@ -295,6 +349,76 @@ pub const FocusTree = struct {
         const chosen = prev_node orelse last_node;
         self.focused = if (chosen) |c| c.id else .none;
         return self.focused;
+    }
+
+    /// Advance focus to the next tab stop restricted to `allowed` handles (e.g. rendered / modal scope).
+    /// Returns `.none` without disturbing current focus if no allowed live tab stops exist. 0 heap allocations.
+    pub fn focusNextAmong(self: *FocusTree, allowed: []const FocusId) FocusId {
+        if (allowed.len == 0) return .none;
+        const cur_opt: ?*const FocusNode = if (self.getNodeConst(self.focused)) |n|
+            (if (n.tab_stop and isInAllowed(allowed, n.id)) n else null)
+        else
+            null;
+
+        var first_node: ?*const FocusNode = null;
+        var next_node: ?*const FocusNode = null;
+
+        for (self.nodes.items) |*node| {
+            if (!node.alive or !node.tab_stop) continue;
+            if (!isInAllowed(allowed, node.id)) continue;
+            if (first_node == null or tabOrderLess(node, first_node.?)) {
+                first_node = node;
+            }
+            if (cur_opt) |cur| {
+                if (tabOrderLess(cur, node)) {
+                    if (next_node == null or tabOrderLess(node, next_node.?)) {
+                        next_node = node;
+                    }
+                }
+            }
+        }
+
+        const chosen = next_node orelse first_node;
+        if (chosen) |c| {
+            self.focused = c.id;
+            return c.id;
+        }
+        return .none;
+    }
+
+    /// Move focus to the previous tab stop restricted to `allowed` handles.
+    /// Returns `.none` without disturbing current focus if no allowed live tab stops exist. 0 heap allocations.
+    pub fn focusPrevAmong(self: *FocusTree, allowed: []const FocusId) FocusId {
+        if (allowed.len == 0) return .none;
+        const cur_opt: ?*const FocusNode = if (self.getNodeConst(self.focused)) |n|
+            (if (n.tab_stop and isInAllowed(allowed, n.id)) n else null)
+        else
+            null;
+
+        var last_node: ?*const FocusNode = null;
+        var prev_node: ?*const FocusNode = null;
+
+        for (self.nodes.items) |*node| {
+            if (!node.alive or !node.tab_stop) continue;
+            if (!isInAllowed(allowed, node.id)) continue;
+            if (last_node == null or tabOrderLess(last_node.?, node)) {
+                last_node = node;
+            }
+            if (cur_opt) |cur| {
+                if (tabOrderLess(node, cur)) {
+                    if (prev_node == null or tabOrderLess(prev_node.?, node)) {
+                        prev_node = node;
+                    }
+                }
+            }
+        }
+
+        const chosen = prev_node orelse last_node;
+        if (chosen) |c| {
+            self.focused = c.id;
+            return c.id;
+        }
+        return .none;
     }
 };
 
@@ -383,21 +507,48 @@ pub const Keymap = struct {
     /// Resolve a keystroke against the deepest matching focus context, falling back to global bindings.
     /// Zero heap allocations.
     pub fn resolve(self: *const Keymap, tree: *const FocusTree, keystroke: Keystroke) ?ActionId {
+        var one: [1]ActionId = undefined;
+        const found = self.resolveCandidates(tree, keystroke, &one);
+        return if (found.len > 0) found[0] else null;
+    }
+
+    /// Resolve all matching candidate actions along the focus ancestry chain (deepest-first),
+    /// followed by any global fallback binding. Allows callers to bubble to parent/global actions
+    /// when a deeper context declines to handle an action. Zero heap allocations.
+    pub fn resolveCandidates(
+        self: *const Keymap,
+        tree: *const FocusTree,
+        keystroke: Keystroke,
+        out_buf: []ActionId,
+    ) []ActionId {
+        if (out_buf.len == 0) return out_buf[0..0];
         const norm = normalizeKeystroke(keystroke);
+        var count: usize = 0;
 
         var cur = tree.focusedId();
         var steps: usize = 0;
         const limit = tree.nodes.items.len + 1;
-        while (cur != .none and steps < limit) : (steps += 1) {
+        while (cur != .none and steps < limit and count < out_buf.len) : (steps += 1) {
             if (tree.getContext(cur)) |ctx_name| {
                 if (self.findInContext(ctx_name, norm)) |action| {
-                    return action;
+                    if (count == 0 or out_buf[count - 1] != action) {
+                        out_buf[count] = action;
+                        count += 1;
+                    }
                 }
             }
             cur = tree.getParent(cur);
         }
 
-        return self.findInContext(null, norm);
+        if (count < out_buf.len) {
+            if (self.findInContext(null, norm)) |global_action| {
+                if (count == 0 or out_buf[count - 1] != global_action) {
+                    out_buf[count] = global_action;
+                    count += 1;
+                }
+            }
+        }
+        return out_buf[0..count];
     }
 
     /// Resolve a keystroke against an explicit list of contexts ordered deepest-first.

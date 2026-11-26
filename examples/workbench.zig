@@ -365,6 +365,7 @@ pub const WorkbenchApp = struct {
     palette_selected: usize = 0,
     last_primitives: usize = 0,
     last_batches: usize = 0,
+    last_frame_us: u64 = 0,
     cached_glyph_count: usize = 0,
     cached_atlas_used_y: u32 = 0,
     cached_line_entries: usize = 0,
@@ -374,12 +375,13 @@ pub const WorkbenchApp = struct {
     editor_line_height: f32 = 20.0,
     editor_gutter_w: f32 = 50.0,
 
-    pub fn snapshotTelemetry(self: *WorkbenchApp, win: *const Window) void {
+    pub fn snapshotTelemetry(self: *WorkbenchApp, win: *const Window, frame_us: u64) void {
         const st = win.scene.stats();
         const ast = win.text_system.atlas.stats();
         const cs = win.text_system.cacheStats();
         self.last_primitives = st.totalPrimitives();
         self.last_batches = st.batches;
+        if (frame_us > 0) self.last_frame_us = frame_us;
         self.cached_glyph_count = ast.mono_glyph_count;
         self.cached_atlas_used_y = ast.mono_used_y;
         self.cached_line_entries = cs.entries;
@@ -905,7 +907,11 @@ pub const WorkbenchApp = struct {
             .bg(theme.emerald_soft)
             .border(1, theme.emerald.withAlpha(0.4));
         _ = pill.child(try win.icon(self.icons.check, 12, 12));
-        _ = pill.child((try win.text("120fps · 0 alloc/frame · 100,000 rows", .mono_bold, 11.5, theme.emerald)).shrink0());
+        const pill_str = if (self.last_primitives > 0)
+            try win.frameAllocPrint("{d} prims · {d} bat · 100,000 rows", .{ self.last_primitives, self.last_batches })
+        else
+            "100,000 rows · VirtualList";
+        _ = pill.child((try win.text(pill_str, .mono_bold, 11.5, theme.emerald)).shrink0());
         _ = right.child(pill);
 
         // Native-styled window controls on Windows when using unified custom titlebar (no extra OS caption bar).
@@ -1052,15 +1058,17 @@ pub const WorkbenchApp = struct {
 
         const atlas_str = try win.frameAllocPrint("{d} gl · {d}px", .{ glyph_cnt, used_y });
         const cache_str = try win.frameAllocPrint("{d} lines", .{line_cnt});
-        const prim_str = try win.frameAllocPrint("{d}p · {d} bat", .{
-            if (self.last_primitives > 0) self.last_primitives else 2240,
-            if (self.last_batches > 0) self.last_batches else 114,
-        });
-        const ent_str = try win.frameAllocPrint("{d} live · 0% idle", .{ent_count});
+        const frame_str = if (self.last_frame_us >= 1000)
+            try win.frameAllocPrint("{d}.{d:0>2} ms", .{ self.last_frame_us / 1000, (self.last_frame_us % 1000) / 10 })
+        else if (self.last_frame_us > 0)
+            try win.frameAllocPrint("{d} us", .{self.last_frame_us})
+        else
+            "--";
+        const ent_str = try win.frameAllocPrint("{d} live", .{ent_count});
 
         _ = card.child(try buildMetricRow(win, theme, "Atlas R8", atlas_str, theme.accent));
         _ = card.child(try buildMetricRow(win, theme, "Cache", cache_str, theme.emerald));
-        _ = card.child(try buildMetricRow(win, theme, "Scene", prim_str, theme.amber));
+        _ = card.child(try buildMetricRow(win, theme, "Last Frame", frame_str, theme.amber));
         _ = card.child(try buildMetricRow(win, theme, "Entities", ent_str, theme.purple));
 
         // Vector PathDraw sparkline (proving Primitive #6 PathDraw live in the workbench!)
@@ -1281,7 +1289,7 @@ pub const WorkbenchApp = struct {
             .borderTop(1, theme.border);
 
         const theme_name = if (self.theme_kind == .dark) "Slate Dark" else "Porcelain Light";
-        const left_txt = try win.frameAllocPrint("zgpui 0.17.0  ·  Theme: {s}  ·  6-Primitive SDF Pipeline", .{theme_name});
+        const left_txt = try win.frameAllocPrint("zgpui v0.1.1  ·  Theme: {s}  ·  6-Primitive SDF Pipeline", .{theme_name});
         _ = bar.child(try win.text(left_txt, .mono, 11.0, theme.text_muted));
         _ = bar.child(try win.text("Ctrl+K Palette   ·   Ctrl+T Theme   ·   Ctrl+G Row #50k   ·   Scroll Table", .mono, 11.0, theme.text_muted));
         return bar.intoElement();
@@ -1582,8 +1590,31 @@ pub const WorkbenchApp = struct {
                 if (is_active_line) theme.accent else theme.text_muted,
             );
 
-            // Shape full line once for accurate selection, caret, and diagnostic x-offsets
+            // Shape full line once and extract all x-offsets before subsequent text calls can touch cache slots.
             const shaped = try win.text_system.shapeLine(line_slice, .mono, font_size);
+            const shaped_width = shaped.width;
+            const caret_x: ?f32 = if (is_active_line) blk: {
+                const caret_local = if (self.editor.head >= line_start) @min(self.editor.head - line_start, line_slice.len) else 0;
+                break :blk code_x + shaped.xForByteIndex(caret_local);
+            } else null;
+
+            const DiagSpan = struct { dx0: f32, dx1: f32, color: Rgba, wavy: bool, message: []const u8 };
+            var diag_spans: [8]DiagSpan = undefined;
+            var diag_span_count: usize = 0;
+            for (diags) |diag| {
+                if (diag.end_byte > line_start and diag.start_byte < line_end and diag_span_count < diag_spans.len) {
+                    const d0 = if (diag.start_byte > line_start) diag.start_byte - line_start else 0;
+                    const d1 = if (diag.end_byte < line_end) diag.end_byte - line_start else line_slice.len;
+                    diag_spans[diag_span_count] = .{
+                        .dx0 = code_x + shaped.xForByteIndex(d0),
+                        .dx1 = code_x + shaped.xForByteIndex(d1),
+                        .color = diag.color,
+                        .wavy = diag.wavy,
+                        .message = diag.message,
+                    };
+                    diag_span_count += 1;
+                }
+            }
 
             // Selection highlight rect if selection intersects this line
             if (self.editor.hasSelection() and sel.end > line_start and sel.start < line_end) {
@@ -1615,52 +1646,44 @@ pub const WorkbenchApp = struct {
             }
 
             // Wavy diagnostic underlines & inline diagnostic pill for any diagnostic on this line
-            for (diags) |diag| {
-                if (diag.end_byte > line_start and diag.start_byte < line_end) {
-                    const d0 = if (diag.start_byte > line_start) diag.start_byte - line_start else 0;
-                    const d1 = if (diag.end_byte < line_end) diag.end_byte - line_start else line_slice.len;
-                    const dx0 = code_x + shaped.xForByteIndex(d0);
-                    const dx1 = code_x + shaped.xForByteIndex(d1);
-                    if (dx1 > dx0) {
-                        try win.scene.insertUnderline(.{
-                            .bounds = Bounds.init(dx0, text_y + metrics.ascent + 2.0, dx1 - dx0, 4.0),
+            for (diag_spans[0..diag_span_count]) |dspan| {
+                if (dspan.dx1 > dspan.dx0) {
+                    try win.scene.insertUnderline(.{
+                        .bounds = Bounds.init(dspan.dx0, text_y + metrics.ascent + 2.0, dspan.dx1 - dspan.dx0, 4.0),
+                        .content_mask = code_mask,
+                        .thickness = 1.6,
+                        .color = dspan.color,
+                        .wavy = dspan.wavy,
+                    });
+                }
+                // Subtle inline diagnostic annotation at end of line
+                if (dspan.message.len > 0) {
+                    const msg_x = code_x + shaped_width + 18.0;
+                    const msg_sz = try win.text_system.measureText(dspan.message, .mono, 11.5);
+                    if (msg_x + 40.0 < bounds.right()) {
+                        try win.scene.insertQuad(.{
+                            .bounds = Bounds.init(msg_x - 6.0, line_y + 2.0, msg_sz.width + 12.0, line_h - 4.0),
                             .content_mask = code_mask,
-                            .thickness = 1.6,
-                            .color = diag.color,
-                            .wavy = diag.wavy,
+                            .corner_radii = Corners.all(4),
+                            .background = dspan.color.withAlpha(0.14),
+                            .border_widths = Edges.all(1),
+                            .border_color = dspan.color.withAlpha(0.35),
                         });
-                    }
-                    // Subtle inline diagnostic annotation at end of line
-                    if (diag.message.len > 0) {
-                        const msg_x = code_x + shaped.width + 18.0;
-                        const msg_sz = try win.text_system.measureText(diag.message, .mono, 11.5);
-                        if (msg_x + 40.0 < bounds.right()) {
-                            try win.scene.insertQuad(.{
-                                .bounds = Bounds.init(msg_x - 6.0, line_y + 2.0, msg_sz.width + 12.0, line_h - 4.0),
-                                .content_mask = code_mask,
-                                .corner_radii = Corners.all(4),
-                                .background = diag.color.withAlpha(0.14),
-                                .border_widths = Edges.all(1),
-                                .border_color = diag.color.withAlpha(0.35),
-                            });
-                            _ = try win.text_system.paintLine(
-                                &win.scene,
-                                .{ .x = msg_x, .y = line_y + (line_h - msg_sz.height) * 0.5 },
-                                code_mask,
-                                diag.message,
-                                .mono,
-                                11.5,
-                                diag.color,
-                            );
-                        }
+                        _ = try win.text_system.paintLine(
+                            &win.scene,
+                            .{ .x = msg_x, .y = line_y + (line_h - msg_sz.height) * 0.5 },
+                            code_mask,
+                            dspan.message,
+                            .mono,
+                            11.5,
+                            dspan.color,
+                        );
                     }
                 }
             }
 
             // Crisp cursor caret on active line
-            if (is_active_line) {
-                const caret_local = if (self.editor.head >= line_start) @min(self.editor.head - line_start, line_slice.len) else 0;
-                const cx = code_x + shaped.xForByteIndex(caret_local);
+            if (caret_x) |cx| {
                 try win.scene.insertQuad(.{
                     .bounds = Bounds.init(cx, line_y + 2.0, 2.0, line_h - 4.0),
                     .content_mask = code_mask,
@@ -2000,12 +2023,21 @@ fn runScreenshot(
 
     // Frame 1 (cold): warms glyph atlas, shaped-line cache, and arena slabs.
     try win.renderFrame(&app, WorkbenchApp.buildRoot);
-    app.snapshotTelemetry(&win);
+    app.snapshotTelemetry(&win, 0);
 
-    // Frame 2 (warm): caches the final snapshotted telemetry strings in TextSystem.
+    // Frame 2 (warm timing pass): measures warm SoftGpu render latency and captures primitive/batch stats.
+    const warm_t0 = std.Io.Clock.awake.now(io);
+    try win.renderFrame(&app, WorkbenchApp.buildRoot);
+    const warm_t1 = std.Io.Clock.awake.now(io);
+    const warm_us: u64 = @intCast(@divTrunc(@max(1, warm_t0.durationTo(warm_t1).nanoseconds), 1_000));
+    app.snapshotTelemetry(&win, warm_us);
+
+    // Frames 3-4 (telemetry stabilization): warm the exact final telemetry strings so counts converge.
+    try win.renderFrame(&app, WorkbenchApp.buildRoot);
+    app.snapshotTelemetry(&win, warm_us);
     try win.renderFrame(&app, WorkbenchApp.buildRoot);
 
-    // Frame 3 (measured steady-state): time and prove 0 backing-heap allocations!
+    // Frame 5 (measured steady-state): time and prove 0 backing-heap allocations!
     counting.resetCounts();
     const t0 = std.Io.Clock.awake.now(io);
     try win.renderFrame(&app, WorkbenchApp.buildRoot);
@@ -2070,12 +2102,12 @@ fn runRecordDemo(
 
     // Warm up telemetry snapshot before frame 0.
     try win.renderFrame(&app, WorkbenchApp.buildRoot);
-    app.snapshotTelemetry(&win);
+    app.snapshotTelemetry(&win, 0);
 
     // 720 frames @ 60fps = 12.0s choreographed live interaction loop.
     const total_frames: usize = 720;
     const filter_word = "theme";
-    const typed_comment = " // 0 alloc/frame";
+    const typed_comment = " // pure Zig SDF";
 
     for (0..total_frames) |f| {
         // 0..45 (0.00-0.75s): Crisp dark hero frame
@@ -2150,14 +2182,17 @@ fn runRecordDemo(
             _ = try win.dispatchInput(.{ .key_down = .{ .key = .up } });
         }
 
-        // 655..720 (10.92-12.0s): Toggle cleanly back to Slate Dark + row #1 for seamless Twitter loop!
+        // 655..720 (10.92-12.0s): Toggle cleanly back to Slate Dark + row #1 for seamless demo loop.
         if (f == 655) {
             _ = try win.dispatchInput(.{ .key_down = .{ .key = .enter } });
             try win.setScrollOffset(EVENT_SCROLL_ID, Point.zero);
         }
 
+        const ft0 = std.Io.Clock.awake.now(io);
         try win.renderFrame(&app, WorkbenchApp.buildRoot);
-        app.snapshotTelemetry(&win);
+        const ft1 = std.Io.Clock.awake.now(io);
+        const frame_us: u64 = @intCast(@divTrunc(@max(1, ft0.durationTo(ft1).nanoseconds), 1_000));
+        app.snapshotTelemetry(&win, frame_us);
         try out.writeAll(soft.pixelsRgba());
     }
 }
@@ -2229,24 +2264,29 @@ fn runWaylandLive(gpa: std.mem.Allocator, io: std.Io, opts: CliOptions) !void {
         app: *WorkbenchApp,
         win: *Window,
         soft: *SoftGpu,
+        io: std.Io,
 
-        fn onEvent(raw_ctx: *anyopaque, ev: InputEvent) anyerror!void {
+        fn onEvent(raw_ctx: *anyopaque, ev: InputEvent) anyerror!bool {
             const c: *@This() = @ptrCast(@alignCast(raw_ctx));
             _ = try c.win.dispatchInput(ev);
+            return c.win.isDirty();
         }
 
         fn onRender(raw_ctx: *anyopaque, wl_win: *wayland_mod.WaylandWindow) anyerror!void {
             const c: *@This() = @ptrCast(@alignCast(raw_ctx));
+            const t0 = std.Io.Clock.awake.now(c.io);
             try c.win.renderFrame(c.app, WorkbenchApp.buildRoot);
-            if (c.app.last_primitives == 0) c.app.snapshotTelemetry(c.win);
+            const t1 = std.Io.Clock.awake.now(c.io);
+            const frame_us: u64 = @intCast(@divTrunc(@max(1, t0.durationTo(t1).nanoseconds), 1_000));
+            c.app.snapshotTelemetry(c.win, frame_us);
             const dst = try wl_win.shmPixelsMut();
             c.soft.copyToBgra(dst);
             try wl_win.commitShm();
         }
     };
 
-    var live_ctx = LiveCtx{ .app = &app, .win = &win, .soft = &soft };
-    try wl.runEventLoop(&live_ctx, LiveCtx.onEvent, LiveCtx.onRender);
+    var live_ctx = LiveCtx{ .app = &app, .win = &win, .soft = &soft, .io = io };
+    try wl.runEventLoopIfDirty(&live_ctx, LiveCtx.onEvent, LiveCtx.onRender);
 }
 
 fn runWindowsLive(gpa: std.mem.Allocator, io: std.Io, opts: CliOptions) !void {
@@ -2273,21 +2313,27 @@ fn runWindowsLive(gpa: std.mem.Allocator, io: std.Io, opts: CliOptions) !void {
     const WinCtx = struct {
         app: *WorkbenchApp,
         win: *Window,
+        io: std.Io,
 
         fn callback(raw_ctx: *anyopaque, backend_gpu: gpu_mod.Gpu, event_opt: ?InputEvent) anyerror!bool {
             const c: *@This() = @ptrCast(@alignCast(raw_ctx));
             c.win.setGpu(backend_gpu);
             if (event_opt) |ev| {
                 _ = try c.win.dispatchInput(ev);
+                d3d11_mod.setCursorStyle(c.win.currentCursorStyle());
                 return c.win.isDirty();
             }
+            const t0 = std.Io.Clock.awake.now(c.io);
             try c.win.renderFrame(c.app, WorkbenchApp.buildRoot);
-            if (c.app.last_primitives == 0) c.app.snapshotTelemetry(c.win);
+            const t1 = std.Io.Clock.awake.now(c.io);
+            const frame_us: u64 = @intCast(@divTrunc(@max(1, t0.durationTo(t1).nanoseconds), 1_000));
+            c.app.snapshotTelemetry(c.win, frame_us);
+            d3d11_mod.setCursorStyle(c.win.currentCursorStyle());
             return false;
         }
     };
 
-    var ctx = WinCtx{ .app = &app, .win = &win };
+    var ctx = WinCtx{ .app = &app, .win = &win, .io = io };
     try d3d11_mod.run(
         gpa,
         .{

@@ -80,6 +80,9 @@ pub const VirtualListStats = struct {
     total_content_height: f32 = 0,
 };
 
+/// Hard upper bound on deferred floating overlays processed in a single frame.
+pub const MAX_DEFERRED_OVERLAYS: usize = 128;
+
 /// Z-ordered, clip-masked interactive spatial region registered during `prepaint`.
 pub const Hitbox = struct {
     id: HitboxId = .none,
@@ -88,7 +91,7 @@ pub const Hitbox = struct {
     clip_bounds: Bounds = Bounds.zero,
     z_index: i32 = 0,
     order: u32 = 0,
-    /// When true, blocks pointer clicks and scroll wheels from reaching lower hitboxes.
+    /// When true, blocks pointer clicks, hover, and scroll wheels from reaching lower hitboxes.
     opaque_hit: bool = false,
     cursor: CursorStyle = .arrow,
     focus_id: FocusId = .none,
@@ -103,6 +106,8 @@ pub const Hitbox = struct {
     scrollable: bool = false,
     scroll_id: u64 = 0,
     scroll_content_size: Size = Size.zero,
+    /// Inner scrollable viewport size (content_bounds.size); falls back to `bounds.size` when null.
+    scroll_viewport_size: ?Size = null,
     on_scroll_ctx: ?*anyopaque = null,
     on_scroll: ?ScrollHandler = null,
 
@@ -117,8 +122,54 @@ fn hitboxOrderLess(_: void, a: Hitbox, b: Hitbox) bool {
     return a.order < b.order;
 }
 
+fn overlayDeferredSeqLess(_: void, a: *element_mod.Element, b: *element_mod.Element) bool {
+    const oa = a.kind.overlay;
+    const ob = b.kind.overlay;
+    if (oa.z_index != ob.z_index) return oa.z_index < ob.z_index;
+    return oa.deferred_seq < ob.deferred_seq;
+}
+
+fn overlayPaintOrderLess(_: void, a: *element_mod.Element, b: *element_mod.Element) bool {
+    const oa = a.kind.overlay;
+    const ob = b.kind.overlay;
+    if (oa.z_index != ob.z_index) return oa.z_index < ob.z_index;
+    return oa.prepaint_order < ob.prepaint_order;
+}
+
+/// Stable cross-frame pointer interaction target identity (avoids transient HitboxId aliasing).
+const HandlerIdentity = struct {
+    element_id: u64 = 0,
+    ctx: ?*anyopaque = null,
+    cb: usize = 0,
+    hitbox_id: HitboxId = .none,
+    frame_gen: u64 = 0,
+
+    fn matches(
+        self: HandlerIdentity,
+        el_id: u64,
+        ctx: ?*anyopaque,
+        cb: usize,
+        hb_id: HitboxId,
+        cur_frame_gen: u64,
+    ) bool {
+        if (self.cb == 0 or self.cb != cb) return false;
+        if (self.frame_gen == cur_frame_gen and self.hitbox_id != hb_id) return false;
+        if (self.element_id != 0 or el_id != 0) {
+            return self.element_id == el_id;
+        }
+        return self.ctx == ctx;
+    }
+};
+
+const HoveredCallbackState = struct {
+    identity: HandlerIdentity,
+    callback: HoverHandler,
+    bounds: Bounds,
+    arena_slot: u1,
+};
+
 /// Core GPUI-style window holding persistent scene/focus/keymap/entity/scroll state
-/// and a per-frame arena whose capacity is retained across frames (0 steady-state allocs).
+/// and double-buffered per-frame arenas whose capacity is retained across frames (0 steady-state allocs).
 pub const Window = struct {
     allocator: std.mem.Allocator,
     viewport_size: Size,
@@ -132,29 +183,34 @@ pub const Window = struct {
     focus: FocusTree,
     keymap: Keymap,
     entities: EntityStore,
-    frame_arena: std.heap.ArenaAllocator,
+    frame_arenas: [2]std.heap.ArenaAllocator,
+    active_arena: u1 = 0,
+    frame_generation: u64 = 1,
 
     scroll_offsets: std.AutoHashMapUnmanaged(u64, Point) = .empty,
     hitboxes: std.ArrayList(Hitbox) = .empty,
     deferred_overlays: std.ArrayList(*element_mod.Element) = .empty,
+    frame_focusables: std.ArrayList(FocusId) = .empty,
 
     dirty: bool = true,
     frame_count: u64 = 0,
     window_focused: bool = true,
 
     mouse_position: Point = Point.zero,
+    has_mouse_position: bool = false,
     hovered_hitbox_id: HitboxId = .none,
-    hovered_element_id: u64 = 0,
-    hovered_callback_hitbox_id: HitboxId = .none,
+    hovered_element_id: ?u64 = null,
+    hovered_cb: ?HoveredCallbackState = null,
     pressed_hitbox_id: HitboxId = .none,
-    pressed_click_hitbox_id: HitboxId = .none,
-    pressed_element_id: u64 = 0,
+    pressed_click: ?HandlerIdentity = null,
+    pressed_element_id: ?u64 = null,
     cursor_style: CursorStyle = .arrow,
 
     ime_preedit_buf: std.ArrayList(u8) = .empty,
 
     next_hitbox_id: u32 = 1,
     next_hitbox_order: u32 = 1,
+    next_overlay_seq: u32 = 1,
     last_virtual_list_stats: VirtualListStats = .{},
 
     action_ctx: ?*anyopaque = null,
@@ -191,7 +247,10 @@ pub const Window = struct {
             .focus = FocusTree.init(allocator),
             .keymap = Keymap.init(allocator),
             .entities = EntityStore.init(allocator),
-            .frame_arena = std.heap.ArenaAllocator.init(allocator),
+            .frame_arenas = .{
+                std.heap.ArenaAllocator.init(allocator),
+                std.heap.ArenaAllocator.init(allocator),
+            },
         };
         errdefer win.deinit();
 
@@ -199,11 +258,15 @@ pub const Window = struct {
         try win.scroll_offsets.ensureTotalCapacity(allocator, 32);
         try win.hitboxes.ensureTotalCapacity(allocator, 64);
         try win.deferred_overlays.ensureTotalCapacity(allocator, 8);
+        try win.frame_focusables.ensureTotalCapacity(allocator, 32);
         try win.layout_tree.nodes.ensureTotalCapacity(allocator, 128);
 
-        // Pre-heat the frame arena with a single contiguous 32 KiB slab.
-        _ = try win.frame_arena.allocator().alloc(u8, 32 * 1024);
-        _ = win.frame_arena.reset(.retain_capacity);
+        // Pre-heat both frame arenas with single contiguous 128 KiB slabs so steady-state frames
+        // allocate 0 bytes and hitboxes/hover-leave contexts stay valid across frames.
+        for (&win.frame_arenas) |*arena| {
+            _ = try arena.allocator().alloc(u8, 128 * 1024);
+            _ = arena.reset(.retain_capacity);
+        }
 
         const phys_w: u32 = @intFromFloat(std.math.clamp(@ceil(safe_size.width * safe_scale), 1.0, 16384.0));
         const phys_h: u32 = @intFromFloat(std.math.clamp(@ceil(safe_size.height * safe_scale), 1.0, 16384.0));
@@ -215,10 +278,13 @@ pub const Window = struct {
 
     pub fn deinit(self: *Window) void {
         self.ime_preedit_buf.deinit(self.allocator);
+        self.frame_focusables.deinit(self.allocator);
         self.deferred_overlays.deinit(self.allocator);
         self.hitboxes.deinit(self.allocator);
         self.scroll_offsets.deinit(self.allocator);
-        self.frame_arena.deinit();
+        for (&self.frame_arenas) |*arena| {
+            arena.deinit();
+        }
         self.entities.deinit();
         self.keymap.deinit();
         self.focus.deinit();
@@ -250,12 +316,16 @@ pub const Window = struct {
     }
 
     pub fn frameAllocator(self: *Window) std.mem.Allocator {
-        return self.frame_arena.allocator();
+        return self.frame_arenas[self.active_arena].allocator();
     }
 
     /// Format a temporary string into the per-frame arena (0 backing-heap allocations in steady state).
     pub fn frameAllocPrint(self: *Window, comptime fmt: []const u8, args: anytype) ![]const u8 {
-        return std.fmt.allocPrint(self.frame_arena.allocator(), fmt, args);
+        return std.fmt.allocPrint(self.frame_arenas[self.active_arena].allocator(), fmt, args);
+    }
+
+    pub fn currentCursorStyle(self: *const Window) CursorStyle {
+        return self.cursor_style;
     }
 
     pub fn markDirty(self: *Window) void {
@@ -289,8 +359,10 @@ pub const Window = struct {
             .y = types.sanitizeNonNeg(offset.y),
         };
         if (self.scroll_offsets.getPtr(scroll_id)) |slot| {
+            if (slot.x == clean.x and slot.y == clean.y) return;
             slot.* = clean;
         } else {
+            if (clean.x == 0.0 and clean.y == 0.0) return;
             try self.scroll_offsets.put(self.allocator, scroll_id, clean);
         }
         self.dirty = true;
@@ -306,7 +378,9 @@ pub const Window = struct {
             .x = std.math.clamp(cur.x + safe_dx, 0.0, max_x),
             .y = std.math.clamp(cur.y + safe_dy, 0.0, max_y),
         };
-        try self.setScrollOffset(scroll_id, next);
+        if (next.x != cur.x or next.y != cur.y) {
+            try self.setScrollOffset(scroll_id, next);
+        }
         return next;
     }
 
@@ -319,8 +393,22 @@ pub const Window = struct {
     }
 
     pub fn isBoundsHovered(self: *const Window, bounds: Bounds, clip: Bounds) bool {
-        if (bounds.isEmpty() or clip.isEmpty()) return false;
+        if (!self.has_mouse_position or bounds.isEmpty() or clip.isEmpty()) return false;
         return clip.contains(self.mouse_position) and bounds.contains(self.mouse_position);
+    }
+
+    /// True iff `id` is under the current pointer position and not occluded by any higher `opaque_hit` layer.
+    pub fn isHitboxHovered(self: *const Window, id: HitboxId) bool {
+        if (!self.has_mouse_position or id == .none) return false;
+        var i: usize = self.hitboxes.items.len;
+        while (i > 0) {
+            i -= 1;
+            const hb = &self.hitboxes.items[i];
+            if (!hb.contains(self.mouse_position)) continue;
+            if (hb.id == id) return true;
+            if (hb.opaque_hit) return false;
+        }
+        return false;
     }
 
     pub fn isFocused(self: *const Window, id: FocusId) bool {
@@ -361,21 +449,142 @@ pub const Window = struct {
     }
 
     pub fn beginFrame(self: *Window) void {
-        _ = self.frame_arena.reset(.retain_capacity);
+        self.active_arena ^= 1;
+        // If a stale hover callback still references the arena about to be reset, drop it
+        // before resetting so no dangling callback ctx can ever be dereferenced.
+        if (self.hovered_cb) |hcb| {
+            if (hcb.arena_slot == self.active_arena) {
+                self.hovered_cb = null;
+            }
+        }
+        _ = self.frame_arenas[self.active_arena].reset(.retain_capacity);
+        self.frame_generation +%= 1;
+        if (self.frame_generation == 0) self.frame_generation = 1;
+        self.text_system.beginFrame();
         self.scene.clear();
         self.layout_tree.clearRetainingCapacity();
         self.hitboxes.clearRetainingCapacity();
         self.deferred_overlays.clearRetainingCapacity();
+        self.frame_focusables.clearRetainingCapacity();
         self.next_hitbox_id = 1;
         self.next_hitbox_order = 1;
+        self.next_overlay_seq = 1;
         self.last_virtual_list_stats = .{};
     }
 
     pub fn endFrame(self: *Window) void {
-        // Consolidate any multi-chunk arena growth at the end of frame 1 so frame >= 2 allocates 0 bytes.
-        _ = self.frame_arena.reset(.retain_capacity);
+        // Keep the active frame arena intact after rendering so hitbox callback contexts
+        // and formatted strings remain valid across input dispatch between frames.
         self.clearDirty();
+        if (self.text_system.needsRedrawAfterOverflow()) {
+            self.dirty = true;
+        }
         self.frame_count += 1;
+    }
+
+    fn syncHoverState(self: *Window, pos: Point, mark_dirty_on_change: bool) bool {
+        const top = self.hitTest(pos);
+        const new_hb_id: HitboxId = if (top) |h| h.id else .none;
+        const new_el_id: ?u64 = if (top) |h| (if (h.element_id != 0) h.element_id else null) else null;
+        const new_cursor: CursorStyle = if (top) |h| h.cursor else .arrow;
+
+        const prev_hb_id = self.hovered_hitbox_id;
+        const prev_el_id = self.hovered_element_id;
+        const prev_cursor = self.cursor_style;
+
+        self.cursor_style = new_cursor;
+
+        // Resolve the topmost hitbox owning an `on_hover` callback (up to any opaque barrier).
+        var new_cb_hb: ?Hitbox = null;
+        {
+            var j: usize = self.hitboxes.items.len;
+            while (j > 0) {
+                j -= 1;
+                const hb = self.hitboxes.items[j];
+                if (!hb.contains(pos)) continue;
+                if (hb.on_hover != null) {
+                    new_cb_hb = hb;
+                    break;
+                }
+                if (hb.opaque_hit) break;
+            }
+        }
+
+        var cb_changed = false;
+        if (new_cb_hb) |hb| {
+            const cb_fn = hb.on_hover.?;
+            const cb_addr = @intFromPtr(cb_fn);
+            const still_same = if (self.hovered_cb) |prev|
+                prev.identity.matches(hb.element_id, hb.on_hover_ctx, cb_addr, hb.id, self.frame_generation)
+            else
+                false;
+
+            if (still_same) {
+                self.hovered_cb = .{
+                    .identity = .{
+                        .element_id = hb.element_id,
+                        .ctx = hb.on_hover_ctx,
+                        .cb = cb_addr,
+                        .hitbox_id = hb.id,
+                        .frame_gen = self.frame_generation,
+                    },
+                    .callback = cb_fn,
+                    .bounds = hb.bounds,
+                    .arena_slot = self.active_arena,
+                };
+            } else {
+                cb_changed = true;
+                const old_cb = self.hovered_cb;
+                self.hovered_cb = .{
+                    .identity = .{
+                        .element_id = hb.element_id,
+                        .ctx = hb.on_hover_ctx,
+                        .cb = cb_addr,
+                        .hitbox_id = hb.id,
+                        .frame_gen = self.frame_generation,
+                    },
+                    .callback = cb_fn,
+                    .bounds = hb.bounds,
+                    .arena_slot = self.active_arena,
+                };
+                if (old_cb) |old| {
+                    old.callback(old.identity.ctx, .{
+                        .position = pos,
+                        .hovered = false,
+                        .hitbox_id = old.identity.hitbox_id,
+                        .element_id = old.identity.element_id,
+                        .bounds = old.bounds,
+                    }, self);
+                }
+                cb_fn(hb.on_hover_ctx, .{
+                    .position = pos,
+                    .hovered = true,
+                    .hitbox_id = hb.id,
+                    .element_id = hb.element_id,
+                    .bounds = hb.bounds,
+                }, self);
+            }
+        } else if (self.hovered_cb) |old| {
+            cb_changed = true;
+            self.hovered_cb = null;
+            old.callback(old.identity.ctx, .{
+                .position = pos,
+                .hovered = false,
+                .hitbox_id = old.identity.hitbox_id,
+                .element_id = old.identity.element_id,
+                .bounds = old.bounds,
+            }, self);
+        }
+
+        const changed = (new_hb_id != prev_hb_id) or (new_el_id != prev_el_id) or cb_changed or (new_cursor != prev_cursor);
+        if (changed) {
+            self.hovered_hitbox_id = new_hb_id;
+            self.hovered_element_id = new_el_id;
+            if (mark_dirty_on_change) {
+                self.dirty = true;
+            }
+        }
+        return top != null;
     }
 
     /// Execute the full 3-phase GPUI element pipeline (`layout` -> `prepaint` -> `paint`),
@@ -391,19 +600,51 @@ pub const Window = struct {
         try element_mod.prepaintElement(root, self, vp_mask, Point.zero, 0);
 
         // Prepaint deferred floating overlays in ascending z-order with full viewport mask.
+        // Index-based loop ensures nested overlays appended during prepaint cannot dangle a slice
+        // and are always laid out, hit-tested, and painted.
         if (self.deferred_overlays.items.len > 1) {
-            std.mem.sort(*element_mod.Element, self.deferred_overlays.items, {}, struct {
-                fn less(_: void, a: *element_mod.Element, b: *element_mod.Element) bool {
-                    return a.kind.overlay.z_index < b.kind.overlay.z_index;
-                }
-            }.less);
+            std.mem.sort(*element_mod.Element, self.deferred_overlays.items, {}, overlayDeferredSeqLess);
         }
-        for (self.deferred_overlays.items) |ov| {
+        var ov_idx: usize = 0;
+        while (ov_idx < self.deferred_overlays.items.len) : (ov_idx += 1) {
+            const ov = self.deferred_overlays.items[ov_idx];
             try element_mod.prepaintOverlayDeferred(ov, self, vp_mask);
+        }
+        // Re-sort all overlays (including nested ones) so paint order == hitbox (z_index, order) order.
+        if (self.deferred_overlays.items.len > 1) {
+            std.mem.sort(*element_mod.Element, self.deferred_overlays.items, {}, overlayPaintOrderLess);
         }
 
         // Keep hitboxes strictly sorted by (z_index, painter order) for O(H) 0-alloc hit-testing.
         std.mem.sort(Hitbox, self.hitboxes.items, {}, hitboxOrderLess);
+
+        // Collect rendered focus handles (scoped to the topmost modal overlay when any overlay is open).
+        self.frame_focusables.clearRetainingCapacity();
+        const modal_cutoff: ?struct { z: i32, order: u32 } = if (self.deferred_overlays.items.len > 0) blk: {
+            const top_ov = self.deferred_overlays.items[self.deferred_overlays.items.len - 1].kind.overlay;
+            break :blk .{ .z = top_ov.z_index, .order = top_ov.prepaint_order };
+        } else null;
+        for (self.hitboxes.items) |hb| {
+            if (hb.focus_id == .none) continue;
+            if (modal_cutoff) |cut| {
+                if (hb.z_index < cut.z or (hb.z_index == cut.z and hb.order < cut.order)) continue;
+            }
+            var exists = false;
+            for (self.frame_focusables.items) |existing| {
+                if (existing == hb.focus_id) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                try self.frame_focusables.append(self.allocator, hb.focus_id);
+            }
+        }
+
+        // Keep hover state, cursor style, and hover-leave callbacks coherent after layout/scroll/modal shifts.
+        if (self.has_mouse_position) {
+            _ = self.syncHoverState(self.mouse_position, false);
+        }
 
         // Phase 3: Paint normal flow primitives, then deferred overlays on top.
         try element_mod.paintElement(root, self, vp_mask);
@@ -445,73 +686,8 @@ pub const Window = struct {
                     .y = types.sanitizeFloat(ev.pos.y, 0.0),
                 };
                 self.mouse_position = pos;
-
-                const top = self.hitTest(pos);
-                const new_hb_id: HitboxId = if (top) |h| h.id else .none;
-                const new_el_id: u64 = if (top) |h| h.element_id else 0;
-                const new_cursor: CursorStyle = if (top) |h| h.cursor else .arrow;
-                self.cursor_style = new_cursor;
-
-                const prev_hb_id = self.hovered_hitbox_id;
-                const prev_el_id = self.hovered_element_id;
-                const prev_cb_id = self.hovered_callback_hitbox_id;
-
-                // Resolve the topmost hitbox owning an `on_hover` callback (up to any opaque barrier).
-                var new_cb_idx: ?usize = null;
-                {
-                    var j: usize = self.hitboxes.items.len;
-                    while (j > 0) {
-                        j -= 1;
-                        const hb = &self.hitboxes.items[j];
-                        if (!hb.contains(pos)) continue;
-                        if (hb.on_hover != null) {
-                            new_cb_idx = j;
-                            break;
-                        }
-                        if (hb.opaque_hit) break;
-                    }
-                }
-                const new_cb_id: HitboxId = if (new_cb_idx) |idx| self.hitboxes.items[idx].id else .none;
-
-                const changed = (new_hb_id != prev_hb_id) or (new_el_id != prev_el_id) or (new_cb_id != prev_cb_id);
-                if (changed) {
-                    self.hovered_hitbox_id = new_hb_id;
-                    self.hovered_element_id = new_el_id;
-                    self.hovered_callback_hitbox_id = new_cb_id;
-
-                    if (new_cb_id != prev_cb_id) {
-                        if (prev_cb_id != .none) {
-                            for (self.hitboxes.items) |*hb| {
-                                if (hb.id == prev_cb_id) {
-                                    if (hb.on_hover) |cb| {
-                                        cb(hb.on_hover_ctx, .{
-                                            .position = pos,
-                                            .hovered = false,
-                                            .hitbox_id = hb.id,
-                                            .element_id = hb.element_id,
-                                            .bounds = hb.bounds,
-                                        }, self);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        if (new_cb_idx) |idx| {
-                            const hb = &self.hitboxes.items[idx];
-                            if (hb.on_hover) |cb| {
-                                cb(hb.on_hover_ctx, .{
-                                    .position = pos,
-                                    .hovered = true,
-                                    .hitbox_id = hb.id,
-                                    .element_id = hb.element_id,
-                                    .bounds = hb.bounds,
-                                }, self);
-                            }
-                        }
-                    }
-                    self.dirty = true;
-                }
-                return top != null;
+                self.has_mouse_position = true;
+                return self.syncHoverState(pos, true);
             },
 
             .mouse_down => |ev| {
@@ -520,9 +696,10 @@ pub const Window = struct {
                     .y = types.sanitizeFloat(ev.pos.y, 0.0),
                 };
                 self.mouse_position = pos;
+                self.has_mouse_position = true;
                 self.pressed_hitbox_id = .none;
-                self.pressed_click_hitbox_id = .none;
-                self.pressed_element_id = 0;
+                self.pressed_click = null;
+                self.pressed_element_id = null;
 
                 var handled = false;
                 var focused_any = false;
@@ -538,17 +715,24 @@ pub const Window = struct {
 
                     if (!set_pressed) {
                         self.pressed_hitbox_id = hb.id;
-                        self.pressed_element_id = hb.element_id;
+                        self.pressed_element_id = if (hb.element_id != 0) hb.element_id else null;
                         set_pressed = true;
                     }
                     if (!set_click_target and hb.on_click != null) {
-                        self.pressed_click_hitbox_id = hb.id;
+                        self.pressed_click = .{
+                            .element_id = hb.element_id,
+                            .ctx = hb.on_click_ctx,
+                            .cb = @intFromPtr(hb.on_click.?),
+                            .hitbox_id = hb.id,
+                            .frame_gen = self.frame_generation,
+                        };
                         set_click_target = true;
                     }
                     if (!focused_any and hb.focus_id != .none) {
-                        _ = self.focus.focus(hb.focus_id);
-                        focused_any = true;
-                        self.dirty = true;
+                        if (self.focus.focus(hb.focus_id)) {
+                            focused_any = true;
+                            self.dirty = true;
+                        }
                     }
                     if (hb.on_mouse_down) |cb| {
                         cb(hb.on_mouse_down_ctx, .{
@@ -579,11 +763,12 @@ pub const Window = struct {
                     .y = types.sanitizeFloat(ev.pos.y, 0.0),
                 };
                 self.mouse_position = pos;
+                self.has_mouse_position = true;
                 const had_press = (self.pressed_hitbox_id != .none);
-                const expected_click_id = self.pressed_click_hitbox_id;
+                const expected_click = self.pressed_click;
                 self.pressed_hitbox_id = .none;
-                self.pressed_click_hitbox_id = .none;
-                self.pressed_element_id = 0;
+                self.pressed_click = null;
+                self.pressed_element_id = null;
 
                 var handled = false;
                 var i: usize = self.hitboxes.items.len;
@@ -593,9 +778,13 @@ pub const Window = struct {
                     if (!hb.contains(pos)) continue;
 
                     if (hb.on_click) |cb| {
-                        // Only trigger click if pointer was also pressed on this clickable target
-                        // (prevents drag-off releases from firing unrelated buttons).
-                        if (expected_click_id == hb.id) {
+                        // Only trigger click if pointer was pressed on the same logical target
+                        // (matches stable element_id / callback identity across re-renders).
+                        const matches_press = if (expected_click) |exp|
+                            exp.matches(hb.element_id, hb.on_click_ctx, @intFromPtr(cb), hb.id, self.frame_generation)
+                        else
+                            false;
+                        if (matches_press) {
                             cb(hb.on_click_ctx, .{
                                 .position = pos,
                                 .button = ev.button,
@@ -624,6 +813,8 @@ pub const Window = struct {
                     .x = types.sanitizeFloat(ev.pos.x, 0.0),
                     .y = types.sanitizeFloat(ev.pos.y, 0.0),
                 };
+                self.mouse_position = pos;
+                self.has_mouse_position = true;
                 const dx = types.sanitizeFloat(ev.delta_x, 0.0);
                 const dy = types.sanitizeFloat(ev.delta_y, 0.0);
 
@@ -634,9 +825,16 @@ pub const Window = struct {
                     if (!hb.contains(pos)) continue;
 
                     if (hb.scrollable) {
-                        const max_x = @max(0.0, hb.scroll_content_size.width - hb.bounds.size.width);
-                        const max_y = @max(0.0, hb.scroll_content_size.height - hb.bounds.size.height);
+                        const view_size = hb.scroll_viewport_size orelse hb.bounds.size;
+                        const max_x = @max(0.0, hb.scroll_content_size.width - view_size.width);
+                        const max_y = @max(0.0, hb.scroll_content_size.height - view_size.height);
+                        const cur = self.scrollOffset(hb.scroll_id);
                         const new_off = try self.scrollBy(hb.scroll_id, dx, dy, .{ .width = max_x, .height = max_y });
+                        const moved = (new_off.x != cur.x) or (new_off.y != cur.y);
+                        if (!moved) {
+                            if (hb.opaque_hit) return false;
+                            continue; // Chain scroll to ancestor scrollable container at boundary.
+                        }
                         if (hb.on_scroll) |cb| {
                             cb(hb.on_scroll_ctx, .{
                                 .position = pos,
@@ -656,9 +854,11 @@ pub const Window = struct {
             },
 
             .key_down => |ks| {
-                // 1. Contextual keymap resolution along focused ancestry chain.
-                if (self.keymap.resolve(&self.focus, ks)) |action| {
-                    if (self.action_handler) |cb| {
+                // 1. Contextual keymap resolution along focused ancestry chain (deepest -> parent -> global).
+                if (self.action_handler) |cb| {
+                    var candidates_buf: [32]ActionId = undefined;
+                    const candidates = self.keymap.resolveCandidates(&self.focus, ks, &candidates_buf);
+                    for (candidates) |action| {
                         if (cb(self.action_ctx, action, self)) {
                             self.dirty = true;
                             return true;
@@ -672,11 +872,21 @@ pub const Window = struct {
                         return true;
                     }
                 }
-                // 3. Default Tab / Shift+Tab focus traversal.
+                // 3. Default Tab / Shift+Tab focus traversal (scoped to rendered / modal focusables once rendered).
                 if (ks.key == .tab and !ks.modifiers.ctrl and !ks.modifiers.alt and !ks.modifiers.meta) {
-                    const next_id = if (ks.modifiers.shift) self.focus.focusPrev() else self.focus.focusNext();
-                    self.dirty = true;
-                    return next_id != .none;
+                    const next_id = if (self.frame_count > 0)
+                        (if (ks.modifiers.shift)
+                            self.focus.focusPrevAmong(self.frame_focusables.items)
+                        else
+                            self.focus.focusNextAmong(self.frame_focusables.items))
+                    else
+                        (if (ks.modifiers.shift) self.focus.focusPrev() else self.focus.focusNext());
+                    if (next_id != .none) {
+                        self.dirty = true;
+                        return true;
+                    }
+                    // Trap Tab inside an open modal even if it has no tab stops.
+                    return self.deferred_overlays.items.len > 0;
                 }
                 return false;
             },

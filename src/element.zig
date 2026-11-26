@@ -119,8 +119,14 @@ pub const VirtualListData = struct {
     stats: VirtualListStats = .{},
 };
 
+/// High bit reserving auto-generated scroll container IDs away from user `element_id`s.
+pub const AUTO_SCROLL_ID_BIT: u64 = 0x8000_0000_0000_0000;
+
 pub const OverlayData = struct {
     z_index: i32 = 100,
+    z_index_set: bool = false,
+    deferred_seq: u32 = 0,
+    prepaint_order: u32 = 0,
     backdrop_color: Rgba = Rgba.fromHexAlpha(0x000000, 0.45),
     anchor: OverlayAnchor = .center,
     on_backdrop_click_ctx: ?*anyopaque = null,
@@ -147,6 +153,7 @@ pub const CustomData = struct {
 /// Arena-allocated UI element participating in the 3-phase `layout -> prepaint -> paint` pipeline.
 pub const Element = struct {
     next_sibling: ?*Element = null,
+    linked: bool = false,
     layout_id: layout_mod.NodeId = .none,
     bounds: Bounds = Bounds.zero,
     content_bounds: Bounds = Bounds.zero,
@@ -626,8 +633,11 @@ pub const Div = struct {
     }
 
     /// Append a single child element (intrusive O(1) link, 0 extra allocations).
+    /// Guards against self-linking or duplicate insertion to prevent intrusive list cycles.
     pub fn child(self: Div, item: anytype) Div {
         const child_ptr = asElementPtr(item);
+        if (child_ptr == self.el or child_ptr.linked) return self;
+        child_ptr.linked = true;
         const d = self.data();
         child_ptr.next_sibling = null;
         if (d.last_child) |last| {
@@ -804,7 +814,9 @@ pub const AnchoredOverlay = struct {
     }
 
     pub fn zIndex(self: AnchoredOverlay, z: i32) AnchoredOverlay {
-        self.data().z_index = z;
+        const d = self.data();
+        d.z_index = z;
+        d.z_index_set = true;
         return self;
     }
 
@@ -841,7 +853,9 @@ pub const AnchoredOverlay = struct {
     }
 
     pub fn child(self: AnchoredOverlay, item: anytype) AnchoredOverlay {
-        self.data().content = asElementPtr(item);
+        const c = asElementPtr(item);
+        if (c == self.el) return self;
+        self.data().content = c;
         return self;
     }
 };
@@ -1109,7 +1123,8 @@ pub fn prepaintElement(
             if (d.style.display == .none) return;
 
             const is_scrollable = (d.style.overflow == .scroll);
-            const eff_scroll_id = d.scroll_id orelse (if (d.element_id != 0) d.element_id else @as(u64, @intFromEnum(el.layout_id)) + 1);
+            const eff_scroll_id: u64 = d.scroll_id orelse
+                (if (d.element_id != 0) d.element_id else (AUTO_SCROLL_ID_BIT | @as(u64, @intFromEnum(el.layout_id))));
 
             const interactive = (d.on_click != null) or
                 (d.on_mouse_down != null) or
@@ -1139,6 +1154,7 @@ pub fn prepaintElement(
                     .scrollable = is_scrollable,
                     .scroll_id = if (is_scrollable) eff_scroll_id else 0,
                     .scroll_content_size = computed.content_size,
+                    .scroll_viewport_size = el.content_bounds.size,
                     .on_scroll_ctx = d.on_scroll_ctx,
                     .on_scroll = d.on_scroll,
                 });
@@ -1181,7 +1197,7 @@ pub fn prepaintElement(
             const scroll_y = std.math.clamp(types.sanitizeNonNeg(raw_scroll_y), 0.0, max_scroll_y);
 
             el.hitbox_id = try window.registerHitbox(.{
-                .element_id = vl.scroll_id,
+                .element_id = 0,
                 .bounds = el.bounds,
                 .clip_bounds = mask.bounds,
                 .z_index = z_index,
@@ -1189,6 +1205,7 @@ pub fn prepaintElement(
                 .scrollable = true,
                 .scroll_id = vl.scroll_id,
                 .scroll_content_size = .{ .width = el.content_bounds.size.width, .height = total_h },
+                .scroll_viewport_size = el.content_bounds.size,
                 .on_scroll_ctx = vl.on_scroll_ctx,
                 .on_scroll = vl.on_scroll,
             });
@@ -1213,7 +1230,7 @@ pub fn prepaintElement(
             else
                 @intFromFloat(first_raw_f);
 
-            const vis_f = @ceil(view_h / safe_row_h);
+            const vis_f = @ceil((scroll_y + view_h) / safe_row_h) - first_raw_f;
             const visible_rows: usize = if (!std.math.isFinite(vis_f) or vis_f <= 0.0)
                 0
             else if (vis_f >= 4096.0)
@@ -1259,8 +1276,14 @@ pub fn prepaintElement(
             window.last_virtual_list_stats = vl.stats;
         },
 
-        .overlay => {
+        .overlay => |*ov| {
             // Defer prepaint & paint so overlays always float above all normal panes & clips.
+            if (window.deferred_overlays.items.len >= window_mod.MAX_DEFERRED_OVERLAYS) return;
+            if (!ov.z_index_set and z_index > ov.z_index) {
+                ov.z_index = z_index;
+            }
+            ov.deferred_seq = window.next_overlay_seq;
+            window.next_overlay_seq +|= 1;
             try window.deferred_overlays.append(window.allocator, el);
         },
 
@@ -1277,10 +1300,13 @@ pub fn prepaintElement(
 /// Prepaint a deferred floating `AnchoredOverlay` against the full viewport.
 pub fn prepaintOverlayDeferred(el: *Element, window: *Window, vp_mask: ContentMask) anyerror!void {
     const ov = &el.kind.overlay;
+    ov.prepaint_order = window.next_hitbox_order;
     el.bounds = vp_mask.bounds;
     el.content_bounds = vp_mask.bounds;
 
-    // Backdrop blocks pointer & scroll events from leaking to underlying panes.
+    // Backdrop, card shield, and modal content all share `ov.z_index` and stack strictly
+    // by monotonic painter `order`, eliminating z-band collisions between stacked overlays
+    // (e.g. z=100 vs z=101) and preventing integer overflow on `zIndex(maxInt(i32))`.
     el.hitbox_id = try window.registerHitbox(.{
         .bounds = vp_mask.bounds,
         .clip_bounds = vp_mask.bounds,
@@ -1325,11 +1351,11 @@ pub fn prepaintOverlayDeferred(el: *Element, window: *Window, vp_mask: ContentMa
         _ = try window.registerHitbox(.{
             .bounds = ov.resolved_content_bounds,
             .clip_bounds = vp_mask.bounds,
-            .z_index = ov.z_index + 1,
+            .z_index = ov.z_index,
             .opaque_hit = true,
         });
 
-        try prepaintElement(content, window, vp_mask, Point.zero, ov.z_index + 2);
+        try prepaintElement(content, window, vp_mask, Point.zero, ov.z_index);
     }
 }
 
@@ -1362,8 +1388,8 @@ pub fn paintElement(el: *Element, window: *Window, mask: ContentMask) anyerror!v
                 });
             }
 
-            const hovered = (d.element_id != 0 and window.isElementHovered(d.element_id)) or
-                (d.hover_background != null and window.isBoundsHovered(el.bounds, mask.bounds));
+            const hovered = (d.hover_background != null) and
+                (el.hitbox_id != .none and window.isHitboxHovered(el.hitbox_id));
             const bg_color = if (hovered and d.hover_background != null)
                 d.hover_background.?
             else

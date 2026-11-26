@@ -295,7 +295,7 @@ pub const Font = struct {
     }
 
     pub fn scaledMetrics(self: *const Font, font_size_px: f32) ScaledMetrics {
-        const size = std.math.clamp(types.sanitizeFloat(font_size_px, 14.0), 4.0, 256.0);
+        const size = std.math.clamp(types.sanitizeFloat(font_size_px, 14.0), 4.0, 1024.0);
         const scale = size / @as(f32, @floatFromInt(self.units_per_em));
         const asc = @max(1.0, @as(f32, @floatFromInt(self.ascent)) * scale);
         // TrueType descent is normally negative (below baseline); return positive magnitude for layout convenience?
@@ -539,7 +539,9 @@ pub const Font = struct {
         const MORE_COMPONENTS: u16 = 0x0020;
         const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
         const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
+        const SCALED_COMPONENT_OFFSET: u16 = 0x0800;
 
+        const parent_base = out.points.items.len;
         var cursor: usize = 10;
         var guard: usize = 0;
         while (guard < MAX_COMPONENT_CALLS) : (guard += 1) {
@@ -552,11 +554,16 @@ pub const Font = struct {
 
             var tx: f32 = 0.0;
             var ty: f32 = 0.0;
+            var match_parent_pt: ?usize = null;
+            var match_child_pt: ?usize = null;
             if ((flags & ARG_1_AND_2_ARE_WORDS) != 0) {
                 if (cursor + 4 > slice.len) return error.Truncated;
                 if ((flags & ARGS_ARE_XY_VALUES) != 0) {
                     tx = @floatFromInt(readI16(slice, cursor));
                     ty = @floatFromInt(readI16(slice, cursor + 2));
+                } else {
+                    match_parent_pt = readU16(slice, cursor);
+                    match_child_pt = readU16(slice, cursor + 2);
                 }
                 cursor += 4;
             } else {
@@ -564,6 +571,9 @@ pub const Font = struct {
                 if ((flags & ARGS_ARE_XY_VALUES) != 0) {
                     tx = @floatFromInt(@as(i8, @bitCast(slice[cursor])));
                     ty = @floatFromInt(@as(i8, @bitCast(slice[cursor + 1])));
+                } else {
+                    match_parent_pt = slice[cursor];
+                    match_child_pt = slice[cursor + 1];
                 }
                 cursor += 2;
             }
@@ -589,8 +599,31 @@ pub const Font = struct {
                 cursor += 8;
             }
 
+            if ((flags & ARGS_ARE_XY_VALUES) != 0 and (flags & SCALED_COMPONENT_OFFSET) != 0) {
+                const stx = comp_xform.a * tx + comp_xform.c * ty;
+                const sty = comp_xform.b * tx + comp_xform.d * ty;
+                comp_xform.tx = stx;
+                comp_xform.ty = sty;
+            }
+
+            const child_base = out.points.items.len;
             const combined = Affine.compose(parent_xform, comp_xform);
             try self.extractOutline(comp_gid, combined, depth + 1, out);
+
+            if (match_parent_pt) |p1| {
+                if (match_child_pt) |p2| {
+                    if (parent_base + p1 < child_base and child_base + p2 < out.points.items.len) {
+                        const pp = out.points.items[parent_base + p1];
+                        const cp = out.points.items[child_base + p2];
+                        const dx = pp.x - cp.x;
+                        const dy = pp.y - cp.y;
+                        for (out.points.items[child_base..]) |*pt| {
+                            pt.x += dx;
+                            pt.y += dy;
+                        }
+                    }
+                }
+            }
 
             if ((flags & MORE_COMPONENTS) == 0) break;
         }
@@ -1023,14 +1056,20 @@ fn parseCmap(cmap: []const u8) Error!ParsedCmaps {
 }
 
 fn validateCmap4(sub: []const u8) ?CmapFormat4 {
-    if (sub.len < 14) return null;
-    const length = readU16(sub, 2);
-    if (length < 14 or length > sub.len) return null;
+    if (sub.len < 16) return null;
+    const length: usize = readU16(sub, 2);
     const seg_count_x2 = readU16(sub, 6);
     if (seg_count_x2 < 2 or (seg_count_x2 & 1) != 0) return null;
     const seg_count: usize = seg_count_x2 / 2;
     const needed: u64 = 16 + @as(u64, seg_count) * 8;
-    if (needed > length) return null;
+    if (needed > sub.len) return null;
+
+    // Large CJK format-4 subtables (>64 KiB) can wrap the u16 `length` field.
+    // Match FreeType: validate `length` when subtable fits in 64 KiB, otherwise bound by outer `sub`.
+    const effective_len: usize = if (sub.len <= 65535) blk: {
+        if (length < 14 or length > sub.len or needed > length) return null;
+        break :blk length;
+    } else sub.len;
 
     const end_code_off: usize = 14;
     const start_code_off: usize = end_code_off + seg_count * 2 + 2;
@@ -1038,7 +1077,7 @@ fn validateCmap4(sub: []const u8) ?CmapFormat4 {
     const id_range_offset_off: usize = id_delta_off + seg_count * 2;
 
     return .{
-        .subtable = sub[0..length],
+        .subtable = sub[0..effective_len],
         .seg_count = seg_count,
         .end_code_off = end_code_off,
         .start_code_off = start_code_off,
@@ -1129,23 +1168,25 @@ fn parseKern(kern: []const u8) struct { pairs: []const u8, n_pairs: u16 } {
         if (pos + 6 > kern.len) break;
         const sub_len: usize = readU16(kern, pos + 2);
         const coverage = readU16(kern, pos + 4);
-        if (sub_len < 6 or pos + sub_len > kern.len) break;
 
         const format = coverage >> 8;
         const horizontal = (coverage & 0x0001) != 0;
         const minimum = (coverage & 0x0002) != 0;
         const cross_stream = (coverage & 0x0004) != 0;
 
-        if (format == 0 and horizontal and !minimum and !cross_stream and sub_len >= 14) {
+        // Check format-0 subtables against remaining `kern` slice rather than u16 `sub_len`,
+        // which wraps mod 65536 for fonts with >10,920 kerning pairs.
+        if (format == 0 and horizontal and !minimum and !cross_stream and pos + 14 <= kern.len) {
             const n_pairs = readU16(kern, pos + 6);
             const pairs_bytes: u64 = 14 + @as(u64, n_pairs) * 6;
-            if (pairs_bytes <= sub_len) {
+            if (pairs_bytes <= kern.len - pos) {
                 return .{
                     .pairs = kern[pos + 14 .. pos + 14 + @as(usize, n_pairs) * 6],
                     .n_pairs = n_pairs,
                 };
             }
         }
+        if (sub_len < 6 or pos + sub_len > kern.len) break;
         pos += sub_len;
     }
     return .{ .pairs = &.{}, .n_pairs = 0 };
@@ -1181,7 +1222,7 @@ pub const FallbackFont = struct {
     pub const BASE_ASCENT: f32 = 11.0;
 
     pub fn scaledMetrics(font_size_px: f32) ScaledMetrics {
-        const size = std.math.clamp(types.sanitizeFloat(font_size_px, 14.0), 6.0, 128.0);
+        const size = std.math.clamp(types.sanitizeFloat(font_size_px, 14.0), 6.0, 512.0);
         const scale = size / @as(f32, BASE_H);
         const asc = BASE_ASCENT * scale;
         const desc = 3.0 * scale;
@@ -1195,12 +1236,12 @@ pub const FallbackFont = struct {
     }
 
     pub fn advanceWidth(font_size_px: f32) f32 {
-        const size = std.math.clamp(types.sanitizeFloat(font_size_px, 14.0), 6.0, 128.0);
+        const size = std.math.clamp(types.sanitizeFloat(font_size_px, 14.0), 6.0, 512.0);
         return @round(size * 0.6);
     }
 
     pub fn rasterizeCodepoint(allocator: std.mem.Allocator, codepoint: u21, font_size_px: f32) Error!GlyphBitmap {
-        const size = std.math.clamp(types.sanitizeFloat(font_size_px, 14.0), 6.0, 128.0);
+        const size = std.math.clamp(types.sanitizeFloat(font_size_px, 14.0), 6.0, 512.0);
         const adv = advanceWidth(size);
 
         if (codepoint == ' ' or codepoint == '\t' or codepoint == '\n' or codepoint == '\r') {
@@ -1742,4 +1783,24 @@ test "ttf synthetic font verifies kern format 0 and cyclic compound depth guard"
     try std.testing.expectApproxEqAbs(@as(f32, -2.0), font.kerning(gid_a, gid_v, 20.0), 0.001);
     // Cyclic compound glyph 1 <-> 2 MUST return CompoundDepthExceeded cleanly!
     try std.testing.expectError(error.CompoundDepthExceeded, font.rasterizeGlyph(alloc, gid_a, 16.0));
+}
+
+test "ttf FallbackFont and Font scaledMetrics support >256px HiDPI sizes cleanly" {
+    const alloc = std.testing.allocator;
+    const sm_fb = FallbackFont.scaledMetrics(400.0);
+    try std.testing.expect(sm_fb.line_height >= 400.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 240.0), FallbackFont.advanceWidth(400.0), 0.01);
+
+    var bmp = try FallbackFont.rasterizeCodepoint(alloc, 'H', 300.0);
+    defer bmp.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 300), bmp.height);
+
+    const bytes = (try readTestFont(alloc, "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")) orelse return;
+    defer alloc.free(bytes);
+    const font = try Font.parse(bytes);
+    const sm_ttf = font.scaledMetrics(400.0);
+    try std.testing.expect(sm_ttf.line_height >= 400.0);
+    var bmp_h = try font.rasterizeCodepoint(alloc, 'H', 400.0);
+    defer bmp_h.deinit(alloc);
+    try std.testing.expect(bmp_h.height > 250);
 }

@@ -5,6 +5,7 @@ const types = zgpui.types;
 const window_mod = zgpui.window;
 const element_mod = zgpui.element;
 const text_mod = zgpui.text;
+const editor_mod = zgpui.editor;
 const soft_gpu_mod = zgpui.soft_gpu;
 const test_platform = zgpui.test_platform;
 
@@ -18,6 +19,7 @@ const Size = types.Size;
 const Element = element_mod.Element;
 const Window = window_mod.Window;
 const TextSystem = text_mod.TextSystem;
+const TextEditor = editor_mod.TextEditor;
 const NullGpu = zgpui.NullGpu;
 const SoftGpu = soft_gpu_mod.SoftGpu;
 const CountingAllocator = test_platform.CountingAllocator;
@@ -27,7 +29,6 @@ const BENCH_ROW_HEIGHT: f32 = 24.0;
 const BENCH_SCROLL_ID: u64 = 0xBEEF_0001;
 
 const BenchApp = struct {
-    scroll_step: usize = 0,
     static_rows_mode: bool = true,
     icon_brand: types.AtlasTile = .{},
     icon_term: types.AtlasTile = .{},
@@ -58,9 +59,9 @@ const BenchApp = struct {
             .borderBottom(1, border);
         var brand = (try win.div()).flexRow().itemsCenter().gap(8);
         _ = brand.child((try win.icon(self.icon_brand, 18, 18)).rounded(4));
-        _ = brand.child(try win.text("zgpui Workbench Benchmark", .sans_bold, 13.0, fg));
+        _ = brand.child(try win.text("zgpui BenchApp", .sans_bold, 13.0, fg));
         _ = top.child(brand);
-        _ = top.child(try win.text("100,000 rows · 0 alloc/frame", .mono_bold, 11.5, emerald));
+        _ = top.child(try win.text("100,000 rows · VirtualList", .mono_bold, 11.5, emerald));
         _ = root.child(top);
 
         // Main split
@@ -195,21 +196,28 @@ fn percentileUs(sorted_ns: []const u64, pct: f64) f64 {
     return @as(f64, @floatFromInt(sorted_ns[idx])) / 1_000.0;
 }
 
+fn meanUs(times_ns: []const u64) f64 {
+    if (times_ns.len == 0) return 0.0;
+    var sum: u128 = 0;
+    for (times_ns) |t| sum += t;
+    return (@as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(times_ns.len))) / 1_000.0;
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
-    var stdout_buf: [4096]u8 = undefined;
+    var stdout_buf: [8192]u8 = undefined;
     var stdout_w = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const out = &stdout_w.interface;
 
-    try out.print("=================================================================\n", .{});
+    try out.print("===========================================================================\n", .{});
     try out.print("  zgpui Floor Benchmark (ReleaseFast, 1280x800, real DejaVu TTF)\n", .{});
-    try out.print("=================================================================\n\n", .{});
+    try out.print("===========================================================================\n\n", .{});
 
-    // -----------------------------------------------------------------
-    // Benchmark 1 & 3: 100,000-Row VirtualList + Zero Steady-State Allocs
-    // -----------------------------------------------------------------
+    // -------------------------------------------------------------------------
+    // [1] Static-Viewport Steady-State VirtualList CPU Frame Build + 0-Alloc Proof
+    // -------------------------------------------------------------------------
     var counting = CountingAllocator.init(gpa);
     const alloc = counting.allocator();
 
@@ -222,24 +230,26 @@ pub fn main(init: std.process.Init) !void {
     defer win.deinit();
 
     var app = BenchApp{
+        .static_rows_mode = true,
         .icon_brand = try ts.atlas.insertPolychromeIcon(.brand, 18),
         .icon_term = try ts.atlas.insertPolychromeIcon(.terminal, 13),
     };
 
     // Warm-up frames (populate glyph atlas, shaped-line cache, and arena slab capacity).
-    try win.renderFrame(&app, BenchApp.build);
-    try win.renderFrame(&app, BenchApp.build);
+    for (0..3) |_| {
+        try win.renderFrame(&app, BenchApp.build);
+    }
 
-    const N_FRAMES: usize = 100;
-    var frame_times_ns: [N_FRAMES]u64 = undefined;
+    const N_STATIC_FRAMES: usize = 100;
+    var static_times_ns: [N_STATIC_FRAMES]u64 = undefined;
 
     counting.resetCounts();
-    for (0..N_FRAMES) |i| {
+    for (0..N_STATIC_FRAMES) |i| {
         win.markDirty();
         const t0 = std.Io.Clock.awake.now(io);
         try win.renderFrame(&app, BenchApp.build);
         const t1 = std.Io.Clock.awake.now(io);
-        frame_times_ns[i] = @intCast(@max(0, t0.durationTo(t1).nanoseconds));
+        static_times_ns[i] = @intCast(@max(0, t0.durationTo(t1).nanoseconds));
     }
     const steady_allocs = counting.alloc_count;
     const steady_resizes = counting.resize_count;
@@ -247,28 +257,26 @@ pub fn main(init: std.process.Init) !void {
     const steady_frees = counting.free_count;
     const steady_bytes = counting.bytes_allocated;
 
-    std.mem.sort(u64, &frame_times_ns, {}, std.sort.asc(u64));
-    const p50_us = percentileUs(&frame_times_ns, 0.50);
-    const p99_us = percentileUs(&frame_times_ns, 0.99);
+    const static_mean_us = meanUs(&static_times_ns);
+    std.mem.sort(u64, &static_times_ns, {}, std.sort.asc(u64));
+    const static_p50_us = percentileUs(&static_times_ns, 0.50);
+    const static_p99_us = percentileUs(&static_times_ns, 0.99);
     const st = win.scene.stats();
     const vl = win.last_virtual_list_stats;
 
-    try out.print("[1] 100,000-Row VirtualList Full Frame (layout + prepaint + paint + batch):\n", .{});
+    try out.print("[1] Static-Viewport 100k-Row VirtualList CPU Frame Build (NullGpu, warm cache):\n", .{});
     try out.print("    total_rows={d}  visible_rendered={d}  primitives={d}  draw_batches={d}\n", .{
         vl.total_items,
         vl.rendered_items,
         st.totalPrimitives(),
         st.batches,
     });
-    try out.print("    p50={d:.2} us ({d:.3} ms)   p99={d:.2} us ({d:.3} ms)\n\n", .{
-        p50_us,
-        p50_us / 1000.0,
-        p99_us,
-        p99_us / 1000.0,
+    try out.print("    mean={d:.2} us   p50={d:.2} us   p99={d:.2} us   (100 dirty frames, no raster/present)\n", .{
+        static_mean_us,
+        static_p50_us,
+        static_p99_us,
     });
-
-    try out.print("[2] Zero Steady-State Heap Allocation Proof (100 consecutive dirty frames):\n", .{});
-    try out.print("    backing_allocs={d}  resizes={d}  remaps={d}  frees={d}  bytes_allocated={d}\n", .{
+    try out.print("    steady_state_heap: allocs={d}  resizes={d}  remaps={d}  frees={d}  bytes={d}\n", .{
         steady_allocs,
         steady_resizes,
         steady_remaps,
@@ -280,27 +288,161 @@ pub fn main(init: std.process.Init) !void {
         try stdout_w.interface.flush();
         return error.NonZeroSteadyStateAllocations;
     } else {
-        try out.print("    STATUS: PASS (0 backing-heap allocations across 100 consecutive frames!)\n\n", .{});
+        try out.print("    STATUS: PASS (0 backing-heap allocations across 100 consecutive frames)\n\n", .{});
     }
 
-    // -----------------------------------------------------------------
-    // Benchmark 3: Shaped-Line Cache Cold vs Warm Latency & Hit Rate
-    // -----------------------------------------------------------------
+    // -------------------------------------------------------------------------
+    // [2] Realistic Continuous Scrolling with Unique Per-Row Strings (100k rows)
+    //     Measures both LRU warm-up allocations and post-warmup O(1) LRU steady state.
+    // -------------------------------------------------------------------------
+    var scroll_counting = CountingAllocator.init(gpa);
+    const s_alloc = scroll_counting.allocator();
+
+    var scroll_ts = try TextSystem.init(s_alloc);
+    defer scroll_ts.deinit();
+    scroll_ts.loadDefaultSystemFonts(io);
+
+    var scroll_gpu = NullGpu.init(1280, 800);
+    var scroll_win = try Window.init(s_alloc, .{ .width = 1280, .height = 800 }, 1.0, scroll_gpu.gpu(), &scroll_ts);
+    defer scroll_win.deinit();
+
+    var scroll_app = BenchApp{
+        .static_rows_mode = false, // format unique `#{d:0>6}` per visible row
+        .icon_brand = try scroll_ts.atlas.insertPolychromeIcon(.brand, 18),
+        .icon_term = try scroll_ts.atlas.insertPolychromeIcon(.terminal, 13),
+    };
+
+    // Prime initial glyphs and frame arena before counting scroll warm-up.
+    try scroll_win.renderFrame(&scroll_app, BenchApp.build);
+    try scroll_win.renderFrame(&scroll_app, BenchApp.build);
+
+    const SCROLL_ROWS_PER_FRAME: usize = 22;
+    const N_WARMUP_SCROLL: usize = 150;
+    const N_STEADY_SCROLL: usize = 500;
+    var warm_scroll_ns: [N_WARMUP_SCROLL]u64 = undefined;
+    var steady_scroll_ns: [N_STEADY_SCROLL]u64 = undefined;
+
+    scroll_counting.resetCounts();
+    var warmup_alloc_frames: usize = 0;
+    var cur_row: usize = 0;
+
+    for (0..N_WARMUP_SCROLL) |i| {
+        cur_row = (cur_row + SCROLL_ROWS_PER_FRAME) % (BENCH_ROWS - 50);
+        try scroll_win.setScrollOffset(BENCH_SCROLL_ID, .{
+            .x = 0,
+            .y = @as(f32, @floatFromInt(cur_row)) * BENCH_ROW_HEIGHT,
+        });
+        const before_ops = scroll_counting.alloc_count + scroll_counting.resize_count + scroll_counting.remap_count;
+        const t0 = std.Io.Clock.awake.now(io);
+        try scroll_win.renderFrame(&scroll_app, BenchApp.build);
+        const t1 = std.Io.Clock.awake.now(io);
+        const after_ops = scroll_counting.alloc_count + scroll_counting.resize_count + scroll_counting.remap_count;
+        if (after_ops > before_ops) warmup_alloc_frames += 1;
+        warm_scroll_ns[i] = @intCast(@max(0, t0.durationTo(t1).nanoseconds));
+    }
+    const warmup_allocs = scroll_counting.alloc_count;
+    const warmup_bytes = scroll_counting.bytes_allocated;
+    const warmup_mean_us = meanUs(&warm_scroll_ns);
+    std.mem.sort(u64, &warm_scroll_ns, {}, std.sort.asc(u64));
+    const warmup_p50_us = percentileUs(&warm_scroll_ns, 0.50);
+    const warmup_p99_us = percentileUs(&warm_scroll_ns, 0.99);
+
+    // Post-warmup phase: all 2,048 LRU cache slots are populated; every frame forces ~22+ evictions!
+    scroll_counting.resetCounts();
+    const cs_before = scroll_ts.cacheStats();
+    var steady_alloc_frames: usize = 0;
+
+    for (0..N_STEADY_SCROLL) |i| {
+        cur_row = (cur_row + SCROLL_ROWS_PER_FRAME) % (BENCH_ROWS - 50);
+        try scroll_win.setScrollOffset(BENCH_SCROLL_ID, .{
+            .x = 0,
+            .y = @as(f32, @floatFromInt(cur_row)) * BENCH_ROW_HEIGHT,
+        });
+        const before_ops = scroll_counting.alloc_count + scroll_counting.resize_count + scroll_counting.remap_count;
+        const t0 = std.Io.Clock.awake.now(io);
+        try scroll_win.renderFrame(&scroll_app, BenchApp.build);
+        const t1 = std.Io.Clock.awake.now(io);
+        const after_ops = scroll_counting.alloc_count + scroll_counting.resize_count + scroll_counting.remap_count;
+        if (after_ops > before_ops) steady_alloc_frames += 1;
+        steady_scroll_ns[i] = @intCast(@max(0, t0.durationTo(t1).nanoseconds));
+    }
+    const cs_after = scroll_ts.cacheStats();
+    const scroll_hits = cs_after.hits -| cs_before.hits;
+    const scroll_misses = cs_after.misses -| cs_before.misses;
+    const scroll_total = scroll_hits + scroll_misses;
+    const scroll_hit_pct = if (scroll_total > 0) (@as(f64, @floatFromInt(scroll_hits)) * 100.0) / @as(f64, @floatFromInt(scroll_total)) else 0.0;
+    const misses_per_frame = @as(f64, @floatFromInt(scroll_misses)) / @as(f64, @floatFromInt(N_STEADY_SCROLL));
+
+    const scroll_post_allocs = scroll_counting.alloc_count;
+    const scroll_post_bytes = scroll_counting.bytes_allocated;
+    const scroll_mean_us = meanUs(&steady_scroll_ns);
+    std.mem.sort(u64, &steady_scroll_ns, {}, std.sort.asc(u64));
+    const scroll_p50_us = percentileUs(&steady_scroll_ns, 0.50);
+    const scroll_p99_us = percentileUs(&steady_scroll_ns, 0.99);
+
+    try out.print("[2] Continuous Scrolling with Unique Row Strings (100k rows, NullGpu, O(1) LRU):\n", .{});
+    try out.print("    warmup ({d} frames filling {d}-slot LRU): alloc_frames={d}/{d}  allocs={d}  bytes={d} KiB\n", .{
+        N_WARMUP_SCROLL,
+        cs_after.capacity,
+        warmup_alloc_frames,
+        N_WARMUP_SCROLL,
+        warmup_allocs,
+        warmup_bytes / 1024,
+    });
+    try out.print("      warmup latency: mean={d:.2} us   p50={d:.2} us   p99={d:.2} us\n", .{
+        warmup_mean_us,
+        warmup_p50_us,
+        warmup_p99_us,
+    });
+    try out.print("    saturated LRU ({d} frames, {d} new rows/frame, {d:.1} misses/frame, {d:.1}% hit rate):\n", .{
+        N_STEADY_SCROLL,
+        SCROLL_ROWS_PER_FRAME,
+        misses_per_frame,
+        scroll_hit_pct,
+    });
+    try out.print("      post-warmup latency: mean={d:.2} us   p50={d:.2} us   p99={d:.2} us\n", .{
+        scroll_mean_us,
+        scroll_p50_us,
+        scroll_p99_us,
+    });
+    try out.print("      post-warmup heap:    alloc_frames={d}/{d}  allocs={d}  bytes={d}\n\n", .{
+        steady_alloc_frames,
+        N_STEADY_SCROLL,
+        scroll_post_allocs,
+        scroll_post_bytes,
+    });
+
+    // -------------------------------------------------------------------------
+    // [3] Shaped-Line Cache Latency (Cold Raster+Shape vs Warm-Atlas Uncached vs Hit)
+    // -------------------------------------------------------------------------
     var ts_cache = try TextSystem.init(gpa);
     defer ts_cache.deinit();
     ts_cache.loadDefaultSystemFonts(io);
 
     const sample_lines = [_][]const u8{
         "pub fn resolveFlexLine(tree: *LayoutTree, parent: NodeId, avail_main: f32) void {",
-        "const std = @import(\"std\"); // pure-Zig 0.17.0 GPU UI framework",
+        "const std = @import(\"std\"); // pure-Zig 0.17.0 UI framework",
         "Analytic Evan Wallace rounded-box Gaussian erf shadow inside ContentMask",
-        "VirtualList materialized 21 visible rows out of 100,000 total items",
-        "Wayland wl_shm memfd_create + SCM_RIGHTS XRGB8888 zero-copy commit",
+        "VirtualList materialized 22 visible rows out of 100,000 total items",
+        "Wayland wl_shm memfd_create + SCM_RIGHTS XRGB8888 double-buffered commit",
         "Direct3D 11 HLSL StructuredBuffer instanced SDF quad + underline pass",
         "TrueType cmap format 4/12 + glyf quadratic Bezier analytic rasterizer",
         "FocusTree ancestry + contextual Keymap resolution in 0 heap allocations",
     };
 
+    // Uncached comparison lines using the exact same ASCII glyph repertoire (already in atlas after cold pass).
+    const uncached_lines = [_][]const u8{
+        "fn computeFlexBounds(tree: *LayoutTree, node: NodeId, avail_cross: f32) void {",
+        "const types = @import(\"types.zig\"); // pure-Zig 0.17.0 geometry primitives",
+        "Rounded-box analytic Gaussian erf drop shadow clipped to ContentMask rect",
+        "VirtualList scrolled 22 fresh visible rows across 100,000 indexed entries",
+        "Wayland wl_shm double-buffered XRGB8888 surface damage + release tracking",
+        "Direct3D 11 HLSL StructuredBuffer instanced sprite + wavy underline batch",
+        "TrueType cmap format 4/12 + glyf quadratic Bezier scanline coverage pass",
+        "FocusTree modal scoping + contextual Keymap fallback with 0 allocations",
+    };
+
+    // Pass A: Cold (first-time TTF glyph rasterization + line shaping)
     const cold_t0 = std.Io.Clock.awake.now(io);
     for (sample_lines) |ln| {
         _ = try ts_cache.shapeLine(ln, .mono, 13.0);
@@ -308,6 +450,15 @@ pub fn main(init: std.process.Init) !void {
     const cold_t1 = std.Io.Clock.awake.now(io);
     const cold_us = @as(f64, @floatFromInt(@max(0, cold_t0.durationTo(cold_t1).nanoseconds))) / 1_000.0;
 
+    // Pass B: Uncached shaping with warm glyph atlas (apples-to-apples pure shaping cost)
+    const uncached_t0 = std.Io.Clock.awake.now(io);
+    for (uncached_lines) |ln| {
+        _ = try ts_cache.shapeLine(ln, .mono, 13.0);
+    }
+    const uncached_t1 = std.Io.Clock.awake.now(io);
+    const uncached_us = @as(f64, @floatFromInt(@max(0, uncached_t0.durationTo(uncached_t1).nanoseconds))) / 1_000.0;
+
+    // Pass C: Warm cache hits (500 rounds over the 8 cached lines)
     const WARM_ITERS: usize = 500;
     const warm_t0 = std.Io.Clock.awake.now(io);
     for (0..WARM_ITERS) |_| {
@@ -318,25 +469,31 @@ pub fn main(init: std.process.Init) !void {
     const warm_t1 = std.Io.Clock.awake.now(io);
     const warm_total_us = @as(f64, @floatFromInt(@max(0, warm_t0.durationTo(warm_t1).nanoseconds))) / 1_000.0;
     const warm_per_batch_us = warm_total_us / @as(f64, @floatFromInt(WARM_ITERS));
+    const warm_ns_per_line = (warm_per_batch_us * 1_000.0) / @as(f64, @floatFromInt(sample_lines.len));
     const cs = ts_cache.cacheStats();
     const total_lookups = cs.hits + cs.misses;
-    const hit_rate = if (total_lookups > 0) (@as(f64, @floatFromInt(cs.hits)) * 100.0) / @as(f64, @floatFromInt(total_lookups)) else 0.0;
+    const fixed_hit_rate = if (total_lookups > 0) (@as(f64, @floatFromInt(cs.hits)) * 100.0) / @as(f64, @floatFromInt(total_lookups)) else 0.0;
 
-    try out.print("[3] Shaped-Line Cache Performance (8 representative lines, {d} warm rounds):\n", .{WARM_ITERS});
-    try out.print("    cold_8_lines={d:.2} us   warm_8_lines={d:.3} us ({d:.1}x speedup)\n", .{
+    try out.print("[3] Shaped-Line Cache Latency (8 representative lines, {d} warm rounds):\n", .{WARM_ITERS});
+    try out.print("    cold_raster_and_shape={d:.2} us   warm_atlas_uncached_shape={d:.2} us   cache_hit={d:.3} us ({d:.1} ns/line)\n", .{
         cold_us,
+        uncached_us,
         warm_per_batch_us,
+        warm_ns_per_line,
+    });
+    try out.print("    speedup: {d:.1}x vs uncached shape (warm atlas)   |   {d:.1}x vs cold raster+shape\n", .{
+        if (warm_per_batch_us > 0.0001) uncached_us / warm_per_batch_us else 0.0,
         if (warm_per_batch_us > 0.0001) cold_us / warm_per_batch_us else 0.0,
     });
-    try out.print("    cache_hits={d}  cache_misses={d}  hit_rate={d:.2}%\n\n", .{
+    try out.print("    fixed_set_lookups: hits={d}  misses={d}  ({d:.2}% fixed-set; see [2] for live scroll hit rate)\n\n", .{
         cs.hits,
         cs.misses,
-        hit_rate,
+        fixed_hit_rate,
     });
 
-    // -----------------------------------------------------------------
-    // Benchmark 4: SoftGpu 1280x800 Full Workbench Rasterization
-    // -----------------------------------------------------------------
+    // -------------------------------------------------------------------------
+    // [4] SoftGpu 1280x800 BenchApp CPU SDF Rasterization (200 frames)
+    // -------------------------------------------------------------------------
     var soft = try SoftGpu.init(gpa, 1280, 800);
     defer soft.deinit();
     var soft_win = try Window.init(gpa, .{ .width = 1280, .height = 800 }, 1.0, soft.gpu(), &ts);
@@ -345,7 +502,7 @@ pub fn main(init: std.process.Init) !void {
     // Warm-up
     try soft_win.renderFrame(&app, BenchApp.build);
 
-    const N_SOFT: usize = 20;
+    const N_SOFT: usize = 200;
     var soft_times_ns: [N_SOFT]u64 = undefined;
     for (0..N_SOFT) |i| {
         soft_win.markDirty();
@@ -354,19 +511,111 @@ pub fn main(init: std.process.Init) !void {
         const t1 = std.Io.Clock.awake.now(io);
         soft_times_ns[i] = @intCast(@max(0, t0.durationTo(t1).nanoseconds));
     }
+    const soft_mean_ms = meanUs(&soft_times_ns) / 1000.0;
     std.mem.sort(u64, &soft_times_ns, {}, std.sort.asc(u64));
     const soft_p50_ms = percentileUs(&soft_times_ns, 0.50) / 1000.0;
+    const soft_p95_ms = percentileUs(&soft_times_ns, 0.95) / 1000.0;
     const soft_p99_ms = percentileUs(&soft_times_ns, 0.99) / 1000.0;
     const soft_fps = if (soft_p50_ms > 0.0) 1000.0 / soft_p50_ms else 0.0;
 
-    try out.print("[4] SoftGpu 1280x800 Full Workbench CPU SDF Rasterization ({d} frames):\n", .{N_SOFT});
-    try out.print("    p50={d:.3} ms ({d:.1} fps)   p99={d:.3} ms   primitives={d}   batches={d}\n", .{
+    try out.print("[4] SoftGpu 1280x800 BenchApp CPU SDF Rasterization ({d} frames, single-threaded):\n", .{N_SOFT});
+    try out.print("    mean={d:.3} ms   p50={d:.3} ms ({d:.1} fps)   p95={d:.3} ms   p99={d:.3} ms\n", .{
+        soft_mean_ms,
         soft_p50_ms,
         soft_fps,
+        soft_p95_ms,
         soft_p99_ms,
+    });
+    try out.print("    primitives={d}   batches={d}   (no damage tracking; full-frame CPU software raster)\n\n", .{
         soft_win.scene.stats().totalPrimitives(),
         soft_win.scene.stats().batches,
     });
-    try out.print("=================================================================\n", .{});
+
+    // -------------------------------------------------------------------------
+    // [5] TextEditor Delta-Undo Memory Footprint (1 MiB buffer x 128 edits)
+    // -------------------------------------------------------------------------
+    const ONE_MIB: usize = 1024 * 1024;
+    const NUM_EDITS: usize = 128;
+
+    const initial_buf = try gpa.alloc(u8, ONE_MIB + 4096);
+    defer gpa.free(initial_buf);
+    for (initial_buf, 0..) |*b, idx| {
+        b.* = if ((idx % 64) == 63) '\n' else @as(u8, 'a' + @as(u8, @intCast(idx % 26)));
+    }
+    const one_mib_slice = initial_buf[0..ONE_MIB];
+
+    var ed_counting = CountingAllocator.init(gpa);
+    var ed = TextEditor.init(ed_counting.allocator());
+    defer ed.deinit();
+
+    // Pre-size ed.buf capacity to 1 MiB + 4 KiB via setText so edits isolate undo-history allocations.
+    try ed.setText(initial_buf);
+    try ed.setText(one_mib_slice);
+
+    ed_counting.resetCounts();
+    const edit_t0 = std.Io.Clock.awake.now(io);
+    for (0..NUM_EDITS) |i| {
+        // Distinct spread-out positions with newline prevent coalescing so all 128 records live in undo_stack.
+        const pos = i * 4096;
+        ed.setCursor(pos, false);
+        try ed.insertText("x\n");
+    }
+    const edit_t1 = std.Io.Clock.awake.now(io);
+    const edit_us = @as(f64, @floatFromInt(@max(0, edit_t0.durationTo(edit_t1).nanoseconds))) / 1_000.0;
+    const undo_alloc_ops = ed_counting.alloc_count + ed_counting.resize_count + ed_counting.remap_count;
+    const undo_bytes = ed_counting.bytes_allocated;
+    const retained_history_bytes = ed.undoHistoryBytes();
+
+    const undo_t0 = std.Io.Clock.awake.now(io);
+    var undone: usize = 0;
+    while (try ed.undo()) : (undone += 1) {}
+    const undo_t1 = std.Io.Clock.awake.now(io);
+    const undo_us = @as(f64, @floatFromInt(@max(0, undo_t0.durationTo(undo_t1).nanoseconds))) / 1_000.0;
+
+    if (undone != NUM_EDITS or !std.mem.eql(u8, ed.text(), one_mib_slice)) {
+        try out.print("[5] TextEditor Delta-Undo: FAILED verification (undone={d}, len={d})\n", .{ undone, ed.len() });
+        try stdout_w.interface.flush();
+        return error.UndoVerificationFailed;
+    }
+
+    const redo_t0 = std.Io.Clock.awake.now(io);
+    var redone: usize = 0;
+    while (try ed.redo()) : (redone += 1) {}
+    const redo_t1 = std.Io.Clock.awake.now(io);
+    const redo_us = @as(f64, @floatFromInt(@max(0, redo_t0.durationTo(redo_t1).nanoseconds))) / 1_000.0;
+
+    if (redone != NUM_EDITS or ed.len() != ONE_MIB + NUM_EDITS * 2) {
+        try out.print("[5] TextEditor Delta-Undo: FAILED redo verification (redone={d}, len={d})\n", .{ redone, ed.len() });
+        try stdout_w.interface.flush();
+        return error.RedoVerificationFailed;
+    }
+
+    const naive_bytes: f64 = @floatFromInt(ONE_MIB * NUM_EDITS);
+    const undo_kib = @as(f64, @floatFromInt(undo_bytes)) / 1024.0;
+    const reduction = if (undo_bytes > 0) naive_bytes / @as(f64, @floatFromInt(undo_bytes)) else 0.0;
+
+    try out.print("[5] TextEditor Delta-Undo Memory Footprint (1 MiB buffer x {d} distinct edits):\n", .{NUM_EDITS});
+    try out.print("    retained_history={d} B ({d:.2} KiB)   total_allocated={d} B ({d:.2} KiB, {d} ops)\n", .{
+        retained_history_bytes,
+        @as(f64, @floatFromInt(retained_history_bytes)) / 1024.0,
+        undo_bytes,
+        undo_kib,
+        undo_alloc_ops,
+    });
+    try out.print("    vs naive full-buffer snapshots (128.0 MiB): {d:.0}x smaller\n", .{reduction});
+    try out.print("    128_edits={d:.1} us   128_undos={d:.1} us   128_redos={d:.1} us   (exact byte-for-byte round-trip verified)\n", .{
+        edit_us,
+        undo_us,
+        redo_us,
+    });
+    if (undo_bytes >= 256 * 1024) {
+        try out.print("    STATUS: FAILED (expected KB-scale delta undo memory, got {d} bytes)\n", .{undo_bytes});
+        try stdout_w.interface.flush();
+        return error.ExcessiveUndoMemory;
+    } else {
+        try out.print("    STATUS: PASS (O(edit) delta-undo memory verified)\n", .{});
+    }
+
+    try out.print("===========================================================================\n", .{});
     try stdout_w.interface.flush();
 }

@@ -72,6 +72,8 @@ pub const CacheStats = struct {
 
 const MAX_FONT_SLOTS: usize = 8;
 const CACHE_CAPACITY: usize = 2048;
+const MAX_ADVANCES_ENTRIES: usize = 16384;
+const LRU_NONE: u32 = std.math.maxInt(u32);
 
 const FontSlot = struct {
     owned_bytes: ?[]u8 = null,
@@ -94,7 +96,10 @@ const CacheKey = struct {
 const CacheSlot = struct {
     key: CacheKey = .{ .text_hash = 0, .text_len = 0, .font_id = .sans, .size_quarter_px = 0 },
     occupied: bool = false,
-    last_used: u64 = 0,
+    in_lru: bool = false,
+    in_free: bool = false,
+    lru_prev: u32 = LRU_NONE,
+    lru_next: u32 = LRU_NONE,
     text_buf: std.ArrayList(u8) = .empty,
     glyphs_buf: std.ArrayList(PositionedGlyph) = .empty,
     line: ShapedLine = .{},
@@ -105,21 +110,25 @@ const CacheSlot = struct {
     }
 };
 
-/// Font manager, dual glyph atlas owner, shaped-line LRU cache, and scene text painter.
+/// Font manager, dual glyph atlas owner, O(1) doubly-linked LRU shaped-line cache, and scene text painter.
 pub const TextSystem = struct {
     allocator: std.mem.Allocator,
     atlas: GlyphAtlas,
     fonts: [MAX_FONT_SLOTS]FontSlot = @splat(.{}),
 
     // Bounded shaped-line cache: `slots` retains fixed capacity (pointer-stable once allocated),
-    // and `cache_map` maps CacheKey -> slot index for O(1) zero-allocation steady-state hits.
+    // `cache_map` maps CacheKey -> slot index, and an intrusive doubly-linked list (`lru_head`/`lru_tail`)
+    // gives strictly O(1) touch on hit and O(1) eviction on miss with 0 extra allocations.
     slots: []CacheSlot,
     used_slots: usize = 0,
+    lru_head: u32 = LRU_NONE,
+    lru_tail: u32 = LRU_NONE,
+    free_head: u32 = LRU_NONE,
     cache_map: std.AutoHashMapUnmanaged(CacheKey, u32) = .empty,
-    use_tick: u64 = 0,
 
-    // Advance-width cache keyed by GlyphKey so cached glyphs skip redundant font queries if needed
+    // Bounded logical-advance cache keyed by logical GlyphKey (cleared on atlas generation bump or cap).
     advances: std.AutoHashMapUnmanaged(GlyphKey, f32) = .empty,
+    advances_gen: u32 = 1,
 
     // Public telemetry counters for benchmarks & workbench metrics
     cache_hits: u64 = 0,
@@ -145,11 +154,13 @@ pub const TextSystem = struct {
         errdefer cache_map.deinit(allocator);
         try cache_map.ensureTotalCapacity(allocator, CACHE_CAPACITY);
 
+        const init_gen = atlas.mono.generation;
         return .{
             .allocator = allocator,
             .atlas = atlas,
             .slots = slots,
             .cache_map = cache_map,
+            .advances_gen = init_gen,
         };
     }
 
@@ -162,8 +173,26 @@ pub const TextSystem = struct {
         self.atlas.deinit();
     }
 
+    /// Execute any deferred atlas overflow reset cleanly at frame start and sync the advances cache.
+    /// Zero-cost no-op in steady state.
+    pub fn beginFrame(self: *TextSystem) void {
+        const gen_before = self.atlas.mono.generation;
+        self.atlas.beginFrame();
+        if (self.atlas.mono.generation != gen_before) {
+            self.advances.clearRetainingCapacity();
+            self.advances_gen = self.atlas.mono.generation;
+        }
+    }
+
+    /// Returns true when a fixed-cap atlas overflowed mid-frame and deferred glyphs need a follow-up frame.
+    pub fn needsRedrawAfterOverflow(self: *const TextSystem) bool {
+        return self.atlas.needsRedrawAfterOverflow();
+    }
+
     /// Load a TrueType font from raw `.ttf` bytes into `font_id` slot.
     /// Duplicates bytes internally so caller may free `ttf_bytes` immediately.
+    /// Resets cached monochrome glyph bitmaps so replaced fonts (or bold->regular fallbacks)
+    /// never render stale bitmaps with new font advances.
     pub fn loadFontFromMemory(self: *TextSystem, font_id: FontId, ttf_bytes: []const u8) !void {
         const idx = @intFromEnum(font_id);
         if (idx >= MAX_FONT_SLOTS) return error.InvalidFont;
@@ -181,6 +210,7 @@ pub const TextSystem = struct {
             .font = parsed,
         };
 
+        self.atlas.resetMonochrome();
         self.invalidateCache();
     }
 
@@ -283,7 +313,9 @@ pub const TextSystem = struct {
     }
 
     /// Shape a single line of UTF-8 text (with kerning & atlas glyph rasterization).
-    /// Returns a pointer to a cached `ShapedLine`. Cache hits perform 0 heap allocations.
+    /// Returns a pointer to a cached `ShapedLine` valid until the slot is evicted by subsequent
+    /// `shapeLine` misses or cleared by `setScaleFactor` / `loadFont*`.
+    /// Cache hits perform strictly O(1) work and 0 heap allocations.
     pub fn shapeLine(self: *TextSystem, text: []const u8, font_id: FontId, font_size: f32) !*const ShapedLine {
         const sz = sanitizeFontSize(font_size);
         const qpx = sizeQuarterPx(sz);
@@ -294,7 +326,6 @@ pub const TextSystem = struct {
             .size_quarter_px = qpx,
         };
         const current_gen = self.atlas.mono.generation;
-        self.use_tick +|= 1;
 
         if (self.cache_map.get(key)) |slot_idx| {
             const slot = &self.slots[slot_idx];
@@ -303,12 +334,17 @@ pub const TextSystem = struct {
                 std.mem.eql(u8, slot.text_buf.items, text))
             {
                 self.cache_hits += 1;
-                slot.last_used = self.use_tick;
+                self.lruTouch(slot_idx);
                 return &slot.line;
             }
             // Stale atlas generation or hash collision: reshape into this slot in place.
             self.cache_misses += 1;
+            errdefer {
+                _ = self.cache_map.remove(key);
+                self.releaseSlot(slot_idx);
+            }
             try self.populateSlot(slot, key, text, font_id, sz, qpx);
+            self.lruTouch(slot_idx);
             return &slot.line;
         }
 
@@ -317,28 +353,90 @@ pub const TextSystem = struct {
         const slot = &self.slots[slot_idx];
         if (slot.occupied) {
             _ = self.cache_map.remove(slot.key);
+            slot.occupied = false;
+        }
+        self.lruRemove(slot_idx);
+        errdefer {
+            _ = self.cache_map.remove(key);
+            self.releaseSlot(slot_idx);
         }
         try self.populateSlot(slot, key, text, font_id, sz, qpx);
         try self.cache_map.put(self.allocator, key, slot_idx);
+        self.lruPushFront(slot_idx);
         return &slot.line;
     }
 
+    fn lruRemove(self: *TextSystem, idx: u32) void {
+        const slot = &self.slots[idx];
+        if (!slot.in_lru) return;
+        const prev = slot.lru_prev;
+        const next = slot.lru_next;
+        if (prev != LRU_NONE) {
+            self.slots[prev].lru_next = next;
+        } else {
+            self.lru_head = next;
+        }
+        if (next != LRU_NONE) {
+            self.slots[next].lru_prev = prev;
+        } else {
+            self.lru_tail = prev;
+        }
+        slot.lru_prev = LRU_NONE;
+        slot.lru_next = LRU_NONE;
+        slot.in_lru = false;
+    }
+
+    fn lruPushFront(self: *TextSystem, idx: u32) void {
+        const slot = &self.slots[idx];
+        if (slot.in_lru) self.lruRemove(idx);
+        slot.lru_prev = LRU_NONE;
+        slot.lru_next = self.lru_head;
+        if (self.lru_head != LRU_NONE) {
+            self.slots[self.lru_head].lru_prev = idx;
+        } else {
+            self.lru_tail = idx;
+        }
+        self.lru_head = idx;
+        slot.in_lru = true;
+    }
+
+    fn lruTouch(self: *TextSystem, idx: u32) void {
+        if (self.lru_head == idx and self.slots[idx].in_lru) return;
+        self.lruPushFront(idx);
+    }
+
+    fn releaseSlot(self: *TextSystem, idx: u32) void {
+        const slot = &self.slots[idx];
+        self.lruRemove(idx);
+        slot.occupied = false;
+        slot.line.glyphs = &.{};
+        if (!slot.in_free) {
+            slot.lru_prev = LRU_NONE;
+            slot.lru_next = self.free_head;
+            self.free_head = idx;
+            slot.in_free = true;
+        }
+    }
+
     fn acquireSlot(self: *TextSystem) u32 {
+        if (self.free_head != LRU_NONE) {
+            const idx = self.free_head;
+            const slot = &self.slots[idx];
+            self.free_head = slot.lru_next;
+            slot.lru_next = LRU_NONE;
+            slot.in_free = false;
+            return idx;
+        }
         if (self.used_slots < self.slots.len) {
             const idx: u32 = @intCast(self.used_slots);
             self.used_slots += 1;
             return idx;
         }
-        // Evict least-recently-used slot
-        var oldest_idx: u32 = 0;
-        var oldest_tick: u64 = std.math.maxInt(u64);
-        for (self.slots, 0..) |s, i| {
-            if (s.last_used < oldest_tick) {
-                oldest_tick = s.last_used;
-                oldest_idx = @intCast(i);
-            }
+        // Strictly O(1) eviction from the tail of the intrusive doubly-linked LRU list.
+        if (self.lru_tail != LRU_NONE) {
+            return self.lru_tail;
         }
-        return oldest_idx;
+        return 0;
     }
 
     fn populateSlot(
@@ -348,111 +446,106 @@ pub const TextSystem = struct {
         text: []const u8,
         font_id: FontId,
         font_size: f32,
-        size_qpx: u16,
+        logical_qpx: u16,
     ) !void {
-        _ = size_qpx;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            const gen_before = self.atlas.mono.generation;
-            slot.text_buf.clearRetainingCapacity();
-            try slot.text_buf.appendSlice(self.allocator, text);
-            slot.glyphs_buf.clearRetainingCapacity();
+        // Never leave `slot.occupied = true` with a dangling `slot.line.glyphs` if any
+        // subsequent allocation fails partway through shaping.
+        slot.occupied = false;
+        slot.line.glyphs = &.{};
 
-            const font_opt = self.resolveFont(font_id);
-            const sm = if (font_opt) |f|
-                f.scaledMetrics(font_size)
-            else
-                ttf.FallbackFont.scaledMetrics(font_size);
+        slot.text_buf.clearRetainingCapacity();
+        try slot.text_buf.appendSlice(self.allocator, text);
+        slot.glyphs_buf.clearRetainingCapacity();
 
-            var pen_x: f32 = 0.0;
-            var prev_gid: ?u16 = null;
-            var i: usize = 0;
+        const font_opt = self.resolveFont(font_id);
+        const sm = if (font_opt) |f|
+            f.scaledMetrics(font_size)
+        else
+            ttf.FallbackFont.scaledMetrics(font_size);
 
-            while (i < text.len) {
-                const decoded = decodeUtf8Resilient(text[i..]);
-                const cp = decoded.cp;
-                const blen = decoded.len;
+        var pen_x: f32 = 0.0;
+        var prev_gid: ?u16 = null;
+        var i: usize = 0;
 
-                if (cp == '\r' or cp == '\n') {
-                    i += blen;
-                    continue;
-                }
+        const scale = self.scale_factor;
+        const phys_size = sanitizePhysicalFontSize(font_size * scale);
+        const phys_qpx = sizeQuarterPx(phys_size);
 
-                if (cp == '\t') {
-                    const space_adv = self.spaceAdvance(font_opt, font_size);
-                    const tab_adv = space_adv * 4.0;
-                    try slot.glyphs_buf.append(self.allocator, .{
-                        .codepoint = cp,
-                        .glyph_id = 0,
-                        .x_offset = pen_x,
-                        .advance_x = tab_adv,
-                        .byte_index = i,
-                        .byte_len = blen,
-                        .tile = .{ .atlas = .monochrome, .generation = self.atlas.mono.generation },
-                    });
-                    pen_x += tab_adv;
-                    prev_gid = null;
-                    i += blen;
-                    continue;
-                }
+        while (i < text.len) {
+            const decoded = decodeUtf8Resilient(text[i..]);
+            const cp = decoded.cp;
+            const blen = decoded.len;
 
-                const gid: u16 = if (font_opt) |f| f.glyphIndex(cp) else 0;
-                if (font_opt) |f| {
-                    if (prev_gid) |pg| {
-                        pen_x += f.kerning(pg, gid, font_size);
-                    }
-                }
-
-                const scale = self.scale_factor;
-                const phys_size = sanitizeFontSize(font_size * scale);
-                const phys_qpx = sizeQuarterPx(phys_size);
-                const gkey = GlyphKey{
-                    .font_id = font_id,
-                    .codepoint = cp,
-                    .size_quarter_px = phys_qpx,
-                };
-
-                const cached = try self.getOrRasterizeGlyph(gkey, font_opt, gid, cp, phys_size);
-                const logical_adv = if (scale > 1.001 or scale < 0.999)
-                    self.computeAdvance(font_opt, gid, font_size)
-                else
-                    cached.advance_x;
-
-                try slot.glyphs_buf.append(self.allocator, .{
-                    .codepoint = cp,
-                    .glyph_id = gid,
-                    .x_offset = pen_x,
-                    .advance_x = logical_adv,
-                    .byte_index = i,
-                    .byte_len = blen,
-                    .tile = cached.tile,
-                });
-                pen_x += logical_adv;
-                prev_gid = gid;
+            if (cp == '\r' or cp == '\n') {
                 i += blen;
-            }
-
-            // If a mid-line atlas overflow happened on the first pass, re-shape once so all
-            // glyphs in the line share the new live atlas generation cleanly.
-            if (attempt == 0 and self.atlas.mono.generation != gen_before) {
                 continue;
             }
 
-            slot.key = key;
-            slot.occupied = true;
-            slot.last_used = self.use_tick;
-            slot.line = .{
-                .width = pen_x,
-                .ascent = sm.ascent,
-                .descent = sm.descent,
-                .line_height = sm.line_height,
+            if (cp == '\t') {
+                const space_adv = self.spaceAdvance(font_opt, font_size);
+                const tab_adv = space_adv * 4.0;
+                try slot.glyphs_buf.append(self.allocator, .{
+                    .codepoint = cp,
+                    .glyph_id = 0,
+                    .x_offset = pen_x,
+                    .advance_x = tab_adv,
+                    .byte_index = i,
+                    .byte_len = blen,
+                    .tile = .{ .atlas = .monochrome, .generation = self.atlas.mono.generation },
+                });
+                pen_x += tab_adv;
+                prev_gid = null;
+                i += blen;
+                continue;
+            }
+
+            const gid: u16 = if (font_opt) |f| f.glyphIndex(cp) else 0;
+            if (font_opt) |f| {
+                if (prev_gid) |pg| {
+                    pen_x += f.kerning(pg, gid, font_size);
+                }
+            }
+
+            const gkey = GlyphKey{
                 .font_id = font_id,
-                .font_size = font_size,
-                .atlas_generation = self.atlas.mono.generation,
-                .glyphs = slot.glyphs_buf.items,
+                .codepoint = cp,
+                .size_quarter_px = phys_qpx,
             };
-            return;
+            const adv_key = GlyphKey{
+                .font_id = font_id,
+                .codepoint = cp,
+                .size_quarter_px = logical_qpx,
+            };
+
+            const cached = try self.getOrRasterizeGlyph(gkey, adv_key, font_opt, gid, cp, font_size, phys_size);
+            const logical_adv = cached.advance_x;
+
+            try slot.glyphs_buf.append(self.allocator, .{
+                .codepoint = cp,
+                .glyph_id = gid,
+                .x_offset = pen_x,
+                .advance_x = logical_adv,
+                .byte_index = i,
+                .byte_len = blen,
+                .tile = cached.tile,
+            });
+            pen_x += logical_adv;
+            prev_gid = gid;
+            i += blen;
         }
+
+        slot.key = key;
+        slot.occupied = true;
+        slot.line = .{
+            .width = pen_x,
+            .ascent = sm.ascent,
+            .descent = sm.descent,
+            .line_height = sm.line_height,
+            .font_id = font_id,
+            .font_size = font_size,
+            .atlas_generation = self.atlas.mono.generation,
+            .glyphs = slot.glyphs_buf.items,
+        };
     }
 
     const GlyphEntry = struct {
@@ -463,29 +556,40 @@ pub const TextSystem = struct {
     fn getOrRasterizeGlyph(
         self: *TextSystem,
         gkey: GlyphKey,
+        adv_key: GlyphKey,
         font_opt: ?*const ttf.Font,
         gid: u16,
         cp: u21,
-        font_size: f32,
+        logical_size: f32,
+        phys_size: f32,
     ) !GlyphEntry {
+        if (self.atlas.mono.generation != self.advances_gen or self.advances.count() >= MAX_ADVANCES_ENTRIES) {
+            self.advances.clearRetainingCapacity();
+            self.advances_gen = self.atlas.mono.generation;
+        }
+
         if (self.atlas.getGlyph(gkey)) |tile| {
             if (tile.generation == self.atlas.mono.generation) {
-                const adv = self.advances.get(gkey) orelse self.computeAdvance(font_opt, gid, font_size);
+                const adv = self.advances.get(adv_key) orelse self.computeLogicalAdvance(font_opt, gid, cp, logical_size, false);
                 return .{ .tile = tile, .advance_x = adv };
             }
         }
 
+        var used_fallback = true;
         var bmp = blk: {
             if (font_opt) |f| {
                 if (gid != 0 or cp == ' ') {
-                    if (f.rasterizeGlyph(self.allocator, gid, font_size)) |b| {
+                    if (f.rasterizeGlyph(self.allocator, gid, phys_size)) |b| {
+                        used_fallback = false;
                         break :blk b;
                     } else |_| {}
                 }
             }
-            break :blk try ttf.FallbackFont.rasterizeCodepoint(self.allocator, cp, font_size);
+            break :blk try ttf.FallbackFont.rasterizeCodepoint(self.allocator, cp, phys_size);
         };
         defer bmp.deinit(self.allocator);
+
+        const logical_adv = self.computeLogicalAdvance(font_opt, gid, cp, logical_size, used_fallback);
 
         const tile = self.atlas.insertGlyph(
             gkey,
@@ -505,8 +609,8 @@ pub const TextSystem = struct {
             else => return err,
         };
 
-        try self.advances.put(self.allocator, gkey, bmp.advance_x);
-        return .{ .tile = tile, .advance_x = bmp.advance_x };
+        try self.advances.put(self.allocator, adv_key, logical_adv);
+        return .{ .tile = tile, .advance_x = logical_adv };
     }
 
     fn spaceAdvance(self: *const TextSystem, font_opt: ?*const ttf.Font, font_size: f32) f32 {
@@ -519,12 +623,23 @@ pub const TextSystem = struct {
         return ttf.FallbackFont.advanceWidth(font_size);
     }
 
-    fn computeAdvance(self: *const TextSystem, font_opt: ?*const ttf.Font, gid: u16, font_size: f32) f32 {
+    fn computeLogicalAdvance(
+        self: *const TextSystem,
+        font_opt: ?*const ttf.Font,
+        gid: u16,
+        cp: u21,
+        logical_size: f32,
+        used_fallback: bool,
+    ) f32 {
         _ = self;
-        if (font_opt) |f| {
-            return f.advanceWidth(gid, font_size);
+        if (!used_fallback) {
+            if (font_opt) |f| {
+                if (gid != 0 or cp == ' ') {
+                    return f.advanceWidth(gid, logical_size);
+                }
+            }
         }
-        return ttf.FallbackFont.advanceWidth(font_size);
+        return ttf.FallbackFont.advanceWidth(logical_size);
     }
 
     pub fn measureText(self: *TextSystem, text: []const u8, font_id: FontId, font_size: f32) !Size {
@@ -645,9 +760,18 @@ pub const TextSystem = struct {
         self.cache_map.clearRetainingCapacity();
         for (self.slots[0..self.used_slots]) |*s| {
             s.occupied = false;
+            s.in_lru = false;
+            s.in_free = false;
+            s.lru_prev = LRU_NONE;
+            s.lru_next = LRU_NONE;
+            s.line.glyphs = &.{};
         }
         self.used_slots = 0;
+        self.lru_head = LRU_NONE;
+        self.lru_tail = LRU_NONE;
+        self.free_head = LRU_NONE;
         self.advances.clearRetainingCapacity();
+        self.advances_gen = self.atlas.mono.generation;
     }
 };
 
@@ -687,8 +811,12 @@ fn sanitizeFontSize(size: f32) f32 {
     return std.math.clamp(types.sanitizeFloat(size, 14.0), 4.0, 256.0);
 }
 
+fn sanitizePhysicalFontSize(size: f32) f32 {
+    return std.math.clamp(types.sanitizeFloat(size, 14.0), 4.0, 512.0);
+}
+
 fn sizeQuarterPx(size: f32) u16 {
-    return @intFromFloat(std.math.clamp(@round(size * 4.0), 16.0, 1024.0));
+    return @intFromFloat(std.math.clamp(@round(size * 4.0), 16.0, 2048.0));
 }
 
 fn decodeUtf8Resilient(bytes: []const u8) struct { cp: u21, len: u8 } {
@@ -784,6 +912,7 @@ test "TextSystem handles NaN font size, invalid UTF-8, and tiny atlas overflow s
         .mono_height = 64,
         .poly_width = 64,
         .poly_height = 64,
+        .allow_grow = false,
     });
     defer ts.deinit();
 
@@ -793,13 +922,225 @@ test "TextSystem handles NaN font size, invalid UTF-8, and tiny atlas overflow s
     try std.testing.expect(std.math.isFinite(line.width));
     try std.testing.expect(line.width > 0);
 
-    // Hammer tiny 64x64 atlas across many distinct ASCII characters
+    // Hammer tiny fixed 64x64 atlas across frames with beginFrame() -> overflows cleanly without corruption
     var buf: [4]u8 = undefined;
+    var saw_advances_cleared = false;
     for (33..126) |ch| {
+        const had_overflow = ts.needsRedrawAfterOverflow();
+        ts.beginFrame();
+        if (had_overflow) {
+            try std.testing.expectEqual(@as(usize, 0), ts.advances.count());
+            saw_advances_cleared = true;
+        }
         buf[0] = @intCast(ch);
         _ = try ts.shapeLine(buf[0..1], .mono, 14.0);
     }
+    ts.beginFrame();
     try std.testing.expect(ts.atlas.stats().mono_overflows >= 1);
+    try std.testing.expect(saw_advances_cleared);
+    // Advances cache stays synced & strictly bounded across resets (never retains all 93+ entries)
+    try std.testing.expectEqual(ts.atlas.mono.generation, ts.advances_gen);
+    try std.testing.expect(ts.advances.count() < 40);
+}
+
+test "TextSystem mid-frame atlas safety: growth & fixed-cap never corrupt earlier Scene sprites" {
+    const alloc = std.testing.allocator;
+    const mask = ContentMask{ .bounds = Bounds.init(0, 0, 800, 600) };
+
+    // Case 1: default allow_grow=true grows 64x64 in place -> 0 stale sprites, 0 pixel changes, all glyphs present!
+    {
+        var ts = try TextSystem.initWithAtlasConfig(alloc, .{
+            .mono_width = 64,
+            .mono_height = 64,
+        });
+        defer ts.deinit();
+
+        var sc = Scene.init(alloc);
+        defer sc.deinit();
+
+        _ = try ts.paintLine(&sc, .{ .x = 0, .y = 0 }, mask, "AB", .mono, 14.0, Rgba.white);
+        try std.testing.expectEqual(@as(usize, 2), sc.monochrome_sprites.items.len);
+        const t0 = sc.monochrome_sprites.items[0].tile;
+        const orig_w = ts.atlas.mono.width;
+        const snap_len = @as(usize, t0.width) * @as(usize, t0.height);
+        const snap = try alloc.alloc(u8, snap_len);
+        defer alloc.free(snap);
+        for (0..t0.height) |r| {
+            const off = (t0.y + r) * orig_w + t0.x;
+            @memcpy(snap[r * t0.width .. (r + 1) * t0.width], ts.atlas.mono.pixels[off .. off + t0.width]);
+        }
+
+        // Paint 50 new glyphs in the SAME frame
+        _ = try ts.paintLine(&sc, .{ .x = 0, .y = 20 }, mask, "CDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", .mono, 14.0, Rgba.white);
+        try std.testing.expectEqual(t0.generation, ts.atlas.mono.generation);
+        try std.testing.expectEqual(@as(usize, 52), sc.monochrome_sprites.items.len);
+        const new_w = ts.atlas.mono.width;
+        for (0..t0.height) |r| {
+            const off = (t0.y + r) * new_w + t0.x;
+            try std.testing.expectEqualSlices(u8, snap[r * t0.width .. (r + 1) * t0.width], ts.atlas.mono.pixels[off .. off + t0.width]);
+        }
+    }
+
+    // Case 2: fixed-cap allow_grow=false -> defers reset to beginFrame(), earlier sprite pixels 100% untouched!
+    {
+        var ts = try TextSystem.initWithAtlasConfig(alloc, .{
+            .mono_width = 64,
+            .mono_height = 64,
+            .allow_grow = false,
+        });
+        defer ts.deinit();
+
+        var sc = Scene.init(alloc);
+        defer sc.deinit();
+
+        _ = try ts.paintLine(&sc, .{ .x = 0, .y = 0 }, mask, "AB", .mono, 14.0, Rgba.white);
+        const t0 = sc.monochrome_sprites.items[0].tile;
+        const snap_len = @as(usize, t0.width) * @as(usize, t0.height);
+        const snap = try alloc.alloc(u8, snap_len);
+        defer alloc.free(snap);
+        for (0..t0.height) |r| {
+            const off = (t0.y + r) * 64 + t0.x;
+            @memcpy(snap[r * t0.width .. (r + 1) * t0.width], ts.atlas.mono.pixels[off .. off + t0.width]);
+        }
+
+        _ = try ts.paintLine(&sc, .{ .x = 0, .y = 20 }, mask, "CDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", .mono, 14.0, Rgba.white);
+        try std.testing.expect(ts.needsRedrawAfterOverflow());
+        try std.testing.expectEqual(t0.generation, ts.atlas.mono.generation);
+        for (sc.monochrome_sprites.items) |sp| {
+            try std.testing.expectEqual(ts.atlas.mono.generation, sp.tile.generation);
+        }
+        for (0..t0.height) |r| {
+            const off = (t0.y + r) * 64 + t0.x;
+            try std.testing.expectEqualSlices(u8, snap[r * t0.width .. (r + 1) * t0.width], ts.atlas.mono.pixels[off .. off + t0.width]);
+        }
+
+        // Next frame: beginFrame() resets cleanly and allows fresh shaping
+        ts.beginFrame();
+        try std.testing.expect(!ts.needsRedrawAfterOverflow());
+        try std.testing.expect(ts.atlas.mono.generation > t0.generation);
+        sc.clear();
+        _ = try ts.paintLine(&sc, .{ .x = 0, .y = 0 }, mask, "XY", .mono, 14.0, Rgba.white);
+        try std.testing.expectEqual(@as(usize, 2), sc.monochrome_sprites.items.len);
+    }
+}
+
+test "TextSystem O(1) doubly-linked LRU evicts least-recently-used slot accurately" {
+    const alloc = std.testing.allocator;
+    var ts = try TextSystem.init(alloc);
+    defer ts.deinit();
+
+    var label_buf: [32]u8 = undefined;
+    // Fill all CACHE_CAPACITY (2048) slots with unique strings "L0000".."L2047"
+    for (0..CACHE_CAPACITY) |i| {
+        const s = try std.fmt.bufPrint(&label_buf, "L{d:0>4}", .{i});
+        _ = try ts.shapeLine(s, .mono, 14.0);
+    }
+    try std.testing.expectEqual(@as(usize, CACHE_CAPACITY), ts.cacheStats().entries);
+
+    // Touch "L0000" -> moves it to MRU head; "L0001" becomes LRU tail!
+    const hits_before_touch = ts.cache_hits;
+    _ = try ts.shapeLine("L0000", .mono, 14.0);
+    try std.testing.expectEqual(hits_before_touch + 1, ts.cache_hits);
+
+    // Insert one new string -> MUST evict "L0001", keeping "L0000"!
+    _ = try ts.shapeLine("L_NEW", .mono, 14.0);
+    try std.testing.expectEqual(@as(usize, CACHE_CAPACITY), ts.cacheStats().entries);
+
+    const hits_check = ts.cache_hits;
+    const misses_check = ts.cache_misses;
+    _ = try ts.shapeLine("L0000", .mono, 14.0);
+    try std.testing.expectEqual(hits_check + 1, ts.cache_hits);
+    try std.testing.expectEqual(misses_check, ts.cache_misses);
+
+    _ = try ts.shapeLine("L0001", .mono, 14.0);
+    try std.testing.expectEqual(misses_check + 1, ts.cache_misses);
+}
+
+test "TextSystem loadFontFromMemory invalidates cached monochrome glyph bitmaps" {
+    const alloc = std.testing.allocator;
+    var ts = try TextSystem.init(alloc);
+    defer ts.deinit();
+
+    const readBytes = struct {
+        fn f(a: std.mem.Allocator, path: []const u8) !?[]u8 {
+            const file = std.Io.Dir.openFileAbsolute(std.testing.io, path, .{}) catch return null;
+            defer file.close(std.testing.io);
+            const len = file.length(std.testing.io) catch return null;
+            if (len == 0 or len > 16 * 1024 * 1024) return null;
+            const buf = try a.alloc(u8, @intCast(len));
+            errdefer a.free(buf);
+            const n = try file.readPositionalAll(std.testing.io, buf, 0);
+            return buf[0..n];
+        }
+    }.f;
+
+    const sans_bytes = (try readBytes(alloc, "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")) orelse return;
+    defer alloc.free(sans_bytes);
+    const mono_bytes = (try readBytes(alloc, "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")) orelse return;
+    defer alloc.free(mono_bytes);
+
+    try ts.loadFontFromMemory(.sans, sans_bytes);
+    const l_sans = try ts.shapeLine("W", .sans, 32.0);
+    const sans_tile_w = l_sans.glyphs[0].tile.width;
+    const sans_adv = l_sans.glyphs[0].advance_x;
+
+    // Reload .sans slot with DejaVuSansMono -> MUST rasterize fresh Mono bitmap, NOT keep wide Sans bitmap!
+    try ts.loadFontFromMemory(.sans, mono_bytes);
+    const l_mono = try ts.shapeLine("W", .sans, 32.0);
+    const mono_tile_w = l_mono.glyphs[0].tile.width;
+    const mono_adv = l_mono.glyphs[0].advance_x;
+
+    try std.testing.expect(mono_tile_w < sans_tile_w);
+    try std.testing.expect(mono_adv < sans_adv);
+}
+
+test "TextSystem HiDPI physical size clamp (512px) and DPI-consistent fallback advance" {
+    const alloc = std.testing.allocator;
+    var ts = try TextSystem.init(alloc);
+    defer ts.deinit();
+    ts.loadDefaultSystemFonts(std.testing.io);
+
+    // Fallback-rendered PUA codepoints must have identical logical width at 1.0x, 1.5x, and 2.0x.
+    const pua = "\u{E000}\u{E001}\u{E002}";
+    ts.setScaleFactor(1.0);
+    const w_1x = (try ts.shapeLine(pua, .sans, 14.0)).width;
+    ts.setScaleFactor(1.5);
+    const w_15x = (try ts.shapeLine(pua, .sans, 14.0)).width;
+    ts.setScaleFactor(2.0);
+    const w_2x = (try ts.shapeLine(pua, .sans, 14.0)).width;
+    try std.testing.expectApproxEqAbs(w_1x, w_15x, 0.001);
+    try std.testing.expectApproxEqAbs(w_1x, w_2x, 0.001);
+
+    // At 2.0x HiDPI, 200px logical text rasterizes at 400px physical (NOT clamped to 256px!).
+    if (ts.hasLoadedFont(.sans)) {
+        ts.setScaleFactor(2.0);
+        const big = try ts.shapeLine("H", .sans, 200.0);
+        try std.testing.expect(big.glyphs.len == 1);
+        // Cap height at 400px physical is ~292px (old 256px clamp shrunk it to ~187px).
+        try std.testing.expect(big.glyphs[0].tile.height > 250);
+    }
+}
+
+test "TextSystem populateSlot OOM leaves no dangling slot or leak" {
+    var fail_idx: usize = 0;
+    while (fail_idx < 12) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+        const alloc = fa.allocator();
+
+        var ts = try TextSystem.init(alloc);
+        defer ts.deinit();
+
+        _ = try ts.shapeLine("seed", .mono, 14.0);
+        fa.fail_index = fa.alloc_index + fail_idx;
+        _ = ts.shapeLine("trigger oom mid-shape abcdefghijklmnop", .mono, 14.0) catch {};
+        fa.fail_index = std.math.maxInt(usize);
+
+        // Subsequent shaping must still work cleanly with zero dangling slots!
+        const ok = try ts.shapeLine("recovered", .mono, 14.0);
+        try std.testing.expectEqual(@as(usize, 9), ok.glyphs.len);
+        const seed_again = try ts.shapeLine("seed", .mono, 14.0);
+        try std.testing.expectEqual(@as(usize, 4), seed_again.glyphs.len);
+    }
 }
 
 test "TextSystem performs strictly 0 steady-state heap allocations across 50 repeated frames" {

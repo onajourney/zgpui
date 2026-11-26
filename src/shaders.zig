@@ -2,6 +2,15 @@ const std = @import("std");
 const types = @import("types.zig");
 const scene = @import("scene.zig");
 
+inline fn sanitizeRgba(c: types.Rgba) [4]f32 {
+    return .{
+        std.math.clamp(types.sanitizeFloat(c.r, 0.0), 0.0, 1.0),
+        std.math.clamp(types.sanitizeFloat(c.g, 0.0), 0.0, 1.0),
+        std.math.clamp(types.sanitizeFloat(c.b, 0.0), 0.0, 1.0),
+        std.math.clamp(types.sanitizeFloat(c.a, 0.0), 0.0, 1.0),
+    };
+}
+
 /// Shared per-frame viewport & atlas constant buffer (`cbuffer` slot b0).
 /// Exact 16-byte HLSL/WGSL alignment (32 bytes).
 pub const ViewportUniforms = extern struct {
@@ -55,15 +64,15 @@ pub const QuadInstance = extern struct {
                 types.sanitizeNonNeg(q.corner_radii.bottom_right),
                 types.sanitizeNonNeg(q.corner_radii.bottom_left),
             },
-            .background = .{ q.background.r, q.background.g, q.background.b, q.background.a },
-            .background_end = .{ q.background_end.r, q.background_end.g, q.background_end.b, q.background_end.a },
+            .background = sanitizeRgba(q.background),
+            .background_end = sanitizeRgba(q.background_end),
             .border_widths = .{
                 types.sanitizeNonNeg(q.border_widths.top),
                 types.sanitizeNonNeg(q.border_widths.right),
                 types.sanitizeNonNeg(q.border_widths.bottom),
                 types.sanitizeNonNeg(q.border_widths.left),
             },
-            .border_color = .{ q.border_color.r, q.border_color.g, q.border_color.b, q.border_color.a },
+            .border_color = sanitizeRgba(q.border_color),
             .flags = if (q.has_gradient) 1 else 0,
         };
     }
@@ -98,7 +107,7 @@ pub const ShadowInstance = extern struct {
                 types.sanitizeNonNeg(s.corner_radii.bottom_right),
                 types.sanitizeNonNeg(s.corner_radii.bottom_left),
             },
-            .color = .{ s.color.r, s.color.g, s.color.b, s.color.a },
+            .color = sanitizeRgba(s.color),
             .blur_radius = types.sanitizeNonNeg(s.blur_radius),
         };
     }
@@ -131,7 +140,7 @@ pub const MonoSpriteInstance = extern struct {
                 @floatFromInt(m.tile.width),
                 @floatFromInt(m.tile.height),
             },
-            .color = .{ m.color.r, m.color.g, m.color.b, m.color.a },
+            .color = sanitizeRgba(m.color),
         };
     }
 };
@@ -199,7 +208,7 @@ pub const UnderlineInstance = extern struct {
                 types.sanitizeNonNeg(u.content_mask.bounds.size.width),
                 types.sanitizeNonNeg(u.content_mask.bounds.size.height),
             },
-            .color = .{ u.color.r, u.color.g, u.color.b, u.color.a },
+            .color = sanitizeRgba(u.color),
             .thickness = types.sanitizeNonNeg(u.thickness),
             .wavy = if (u.wavy) 1 else 0,
         };
@@ -295,7 +304,7 @@ pub const QUAD_HLSL: []const u8 =
     \\        discard;
     \\    }
     \\    float4 rect = q.bounds * scale_factor;
-    \\    float4 radii = q.corner_radii * scale_factor;
+    \\    float4 radii = clamp(q.corner_radii * scale_factor, 0.0, 0.5 * min(rect.z, rect.w));
     \\    float outer_d = sd_rounded_box(pos, rect, radii);
     \\    float outer_alpha = saturate(0.5 - outer_d);
     \\    if (outer_alpha <= 0.0001) discard;
@@ -784,7 +793,7 @@ pub const QUAD_WGSL: []const u8 =
     \\        discard;
     \\    }
     \\    let rect = q.bounds * u_view.scale_factor;
-    \\    let radii = q.corner_radii * u_view.scale_factor;
+    \\    let radii = clamp(q.corner_radii * u_view.scale_factor, vec4<f32>(0.0), vec4<f32>(0.5 * min(rect.z, rect.w)));
     \\    let outer_alpha = clamp(0.5 - sd_rounded_box(pos, rect, radii), 0.0, 1.0);
     \\    if (outer_alpha <= 0.0001) { discard; }
     \\    var fill = q.background;
@@ -1183,14 +1192,27 @@ test "GPU instance layouts match HLSL/WGSL StructuredBuffer strides" {
         try std.testing.expect(std.mem.indexOf(u8, src, "fs_main") != null);
     }
 
-    // Conversion sanity & NaN sanitization.
+    // Conversion sanity & NaN sanitization (bounds & colors).
     const mask = scene.ContentMask{ .bounds = types.Bounds.init(0, 0, 1280, 800) };
     const q = QuadInstance.fromScene(.{
         .bounds = types.Bounds.init(std.math.nan(f32), 10, 100, 50),
         .content_mask = mask,
-        .background = types.Rgba.white,
+        .background = .{ .r = std.math.nan(f32), .g = 2.5, .b = -0.5, .a = std.math.inf(f32) },
         .has_gradient = true,
     });
     try std.testing.expectEqual(@as(f32, 0.0), q.bounds[0]);
+    try std.testing.expectEqual(@as(f32, 0.0), q.background[0]);
+    try std.testing.expectEqual(@as(f32, 1.0), q.background[1]);
+    try std.testing.expectEqual(@as(f32, 0.0), q.background[2]);
+    try std.testing.expectEqual(@as(f32, 0.0), q.background[3]);
     try std.testing.expectEqual(@as(u32, 1), q.flags);
+
+    // Parity check: both HLSL and WGSL clamp outer corner_radii to 0.5*min(w,h) before computing inner_radii.
+    const hlsl_clamp = std.mem.indexOf(u8, QUAD_HLSL, "float4 radii = clamp(q.corner_radii * scale_factor, 0.0, 0.5 * min(rect.z, rect.w));") orelse return error.MissingHlslRadiusClamp;
+    const hlsl_inner = std.mem.indexOf(u8, QUAD_HLSL, "float4 inner_radii") orelse return error.MissingHlslInnerRadii;
+    try std.testing.expect(hlsl_clamp < hlsl_inner);
+
+    const wgsl_clamp = std.mem.indexOf(u8, QUAD_WGSL, "let radii = clamp(q.corner_radii * u_view.scale_factor, vec4<f32>(0.0), vec4<f32>(0.5 * min(rect.z, rect.w)));") orelse return error.MissingWgslRadiusClamp;
+    const wgsl_inner = std.mem.indexOf(u8, QUAD_WGSL, "let inner_radii") orelse return error.MissingWgslInnerRadii;
+    try std.testing.expect(wgsl_clamp < wgsl_inner);
 }

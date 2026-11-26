@@ -74,6 +74,39 @@ pub fn closeActiveWindow() void {
     if (comptime is_supported) Win32Impl.closeActiveWindow();
 }
 
+pub fn setCursorStyle(style: types.CursorStyle) void {
+    if (comptime is_supported) Win32Impl.setCursorStyle(style);
+}
+
+/// Lossy UTF-16LE -> valid UTF-8 decoder replacing unpaired surrogates with U+FFFD.
+fn utf16LeLossyToUtf8Alloc(allocator: std.mem.Allocator, wide: []const u16) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, wide.len);
+    var i: usize = 0;
+    while (i < wide.len) {
+        const unit = wide[i];
+        i += 1;
+        var cp: u21 = unit;
+        if (unit >= 0xD800 and unit <= 0xDBFF) {
+            if (i < wide.len and wide[i] >= 0xDC00 and wide[i] <= 0xDFFF) {
+                const hi: u21 = unit - 0xD800;
+                const lo: u21 = wide[i] - 0xDC00;
+                cp = 0x10000 + ((hi << 10) | lo);
+                i += 1;
+            } else {
+                cp = 0xFFFD;
+            }
+        } else if (unit >= 0xDC00 and unit <= 0xDFFF) {
+            cp = 0xFFFD;
+        }
+        var buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &buf) catch continue;
+        try out.appendSlice(allocator, buf[0..n]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 // ============================================================================
 // Non-Windows compile-clean stub (zero Win32 symbol references on Linux/macOS)
 // ============================================================================
@@ -157,8 +190,22 @@ const Win32Impl = struct {
         .Data4 = .{ 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c },
     };
 
+    const IID_IDXGIFactory = GUID{
+        .Data1 = 0x7b7166ec,
+        .Data2 = 0x21c7,
+        .Data3 = 0x44ae,
+        .Data4 = .{ 0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69 },
+    };
+
     const POINT = extern struct { x: i32, y: i32 };
     const RECT = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+
+    const TRACKMOUSEEVENT = extern struct {
+        cbSize: DWORD = @sizeOf(TRACKMOUSEEVENT),
+        dwFlags: DWORD = 0,
+        hwndTrack: HWND,
+        dwHoverTime: DWORD = 0,
+    };
 
     const MSG = extern struct {
         hwnd: ?HWND,
@@ -209,6 +256,8 @@ const Win32Impl = struct {
     const WM_KEYDOWN: UINT = 0x0100;
     const WM_CHAR: UINT = 0x0102;
     const WM_SYSKEYDOWN: UINT = 0x0104;
+    const WM_SYSCHAR: UINT = 0x0106;
+    const WM_IME_ENDCOMPOSITION: UINT = 0x010E;
     const WM_IME_COMPOSITION: UINT = 0x010F;
     const WM_MOUSEMOVE: UINT = 0x0200;
     const WM_LBUTTONDOWN: UINT = 0x0201;
@@ -220,6 +269,8 @@ const Win32Impl = struct {
     const WM_MBUTTONUP: UINT = 0x0208;
     const WM_MOUSEWHEEL: UINT = 0x020A;
     const WM_MOUSEHWHEEL: UINT = 0x020E;
+    const WM_CAPTURECHANGED: UINT = 0x0215;
+    const WM_MOUSELEAVE: UINT = 0x02A3;
     const WM_DPICHANGED: UINT = 0x02E0;
 
     const CS_VREDRAW: UINT = 0x0001;
@@ -244,16 +295,23 @@ const Win32Impl = struct {
     const HTBOTTOMRIGHT: LRESULT = 17;
     const SWP_NOMOVE: UINT = 0x0002;
     const SWP_NOZORDER: UINT = 0x0004;
+    const SWP_NOACTIVATE: UINT = 0x0010;
     const SWP_FRAMECHANGED: UINT = 0x0020;
     const SM_CXSCREEN: INT = 0;
     const SM_CYSCREEN: INT = 1;
     const SM_CXFRAME: INT = 32;
+    const SM_CYFRAME: INT = 33;
     const SM_CXPADDEDBORDER: INT = 92;
     const LOGPIXELSX: INT = 88;
     const CF_UNICODETEXT: UINT = 13;
     const GMEM_MOVEABLE: UINT = 0x0002;
     const GCS_COMPSTR: DWORD = 0x0008;
     const GCS_RESULTSTR: DWORD = 0x0800;
+    const TME_LEAVE: DWORD = 0x00000002;
+    const ERROR_CLASS_ALREADY_EXISTS: DWORD = 1410;
+    const DXGI_MWA_NO_ALT_ENTER: UINT = 0x2;
+    const DXGI_ERROR_DEVICE_REMOVED: HRESULT = @bitCast(@as(u32, 0x887A0005));
+    const DXGI_ERROR_DEVICE_RESET: HRESULT = @bitCast(@as(u32, 0x887A0007));
 
     // Virtual-Key codes
     const VK_BACK: u32 = 0x08;
@@ -487,6 +545,21 @@ const Win32Impl = struct {
     const ID3D11RasterizerState = ComObject(IUnknownVtbl);
     const ID3D11SamplerState = ComObject(IUnknownVtbl);
 
+    const IDXGIFactory = ComObject(extern struct {
+        // 0..2 IUnknown
+        QueryInterface: OpaqueFn,
+        AddRef: OpaqueFn,
+        Release: *const fn (*anyopaque) callconv(.winapi) ULONG,
+        // 3..6 IDXGIObject
+        SetPrivateData: OpaqueFn,
+        SetPrivateDataInterface: OpaqueFn,
+        GetPrivateData: OpaqueFn,
+        GetParent: *const fn (*anyopaque, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
+        // 7..8 IDXGIFactory
+        EnumAdapters: OpaqueFn,
+        MakeWindowAssociation: *const fn (*anyopaque, HWND, UINT) callconv(.winapi) HRESULT,
+    });
+
     const IDXGISwapChain = ComObject(extern struct {
         // 0..2 IUnknown
         QueryInterface: OpaqueFn,
@@ -496,7 +569,7 @@ const Win32Impl = struct {
         SetPrivateData: OpaqueFn,
         SetPrivateDataInterface: OpaqueFn,
         GetPrivateData: OpaqueFn,
-        GetParent: OpaqueFn,
+        GetParent: *const fn (*anyopaque, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
         // 7 IDXGIDeviceSubObject
         GetDevice: OpaqueFn,
         // 8..13 IDXGISwapChain
@@ -600,10 +673,12 @@ const Win32Impl = struct {
     extern "kernel32" fn GetModuleHandleW(lpModuleName: ?[*:0]const u16) callconv(.winapi) ?HMODULE;
     extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?HMODULE;
     extern "kernel32" fn GetProcAddress(hModule: HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+    extern "kernel32" fn GetLastError() callconv(.winapi) DWORD;
     extern "kernel32" fn GlobalAlloc(uFlags: UINT, dwBytes: usize) callconv(.winapi) ?HGLOBAL;
     extern "kernel32" fn GlobalLock(hMem: HGLOBAL) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn GlobalUnlock(hMem: HGLOBAL) callconv(.winapi) BOOL;
     extern "kernel32" fn GlobalFree(hMem: HGLOBAL) callconv(.winapi) ?HGLOBAL;
+    extern "kernel32" fn GlobalSize(hMem: HGLOBAL) callconv(.winapi) usize;
 
     extern "user32" fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) callconv(.winapi) ATOM;
     extern "user32" fn CreateWindowExW(
@@ -644,6 +719,9 @@ const Win32Impl = struct {
     extern "user32" fn SetCursor(hCursor: ?HCURSOR) callconv(.winapi) ?HCURSOR;
     extern "user32" fn GetKeyState(nVirtKey: INT) callconv(.winapi) i16;
     extern "user32" fn ScreenToClient(hWnd: HWND, lpPoint: *POINT) callconv(.winapi) BOOL;
+    extern "user32" fn SetCapture(hWnd: HWND) callconv(.winapi) ?HWND;
+    extern "user32" fn ReleaseCapture() callconv(.winapi) BOOL;
+    extern "user32" fn TrackMouseEvent(lpEventTrack: *TRACKMOUSEEVENT) callconv(.winapi) BOOL;
     extern "user32" fn GetDC(hWnd: ?HWND) callconv(.winapi) ?HDC;
     extern "user32" fn ReleaseDC(hWnd: ?HWND, hDC: HDC) callconv(.winapi) INT;
     extern "user32" fn SetProcessDPIAware() callconv(.winapi) BOOL;
@@ -854,6 +932,13 @@ const Win32Impl = struct {
 
         mono_atlas: AtlasTexture = .{},
         poly_atlas: AtlasTexture = .{},
+        // CPU shadow copies of latest atlases so device-lost recovery restores text/icons immediately.
+        mono_shadow: std.ArrayList(u8) = .empty,
+        mono_shadow_w: u32 = 0,
+        mono_shadow_h: u32 = 0,
+        poly_shadow: std.ArrayList(u8) = .empty,
+        poly_shadow_w: u32 = 0,
+        poly_shadow_h: u32 = 0,
 
         // Reusable CPU staging arrays (0 steady-state heap allocations per frame!)
         stage_quads: std.ArrayList(shaders.QuadInstance) = .empty,
@@ -916,6 +1001,24 @@ const Win32Impl = struct {
             const dc = ctx.?;
             const sc = swap_chain.?;
 
+            // Release partially initialized COM objects if any setup step fails before `self` takes ownership.
+            var handed_off = false;
+            errdefer if (!handed_off) {
+                sc.release();
+                dc.release();
+                dev.release();
+            };
+
+            // Disable DXGI's implicit Alt+Enter exclusive-fullscreen hook on borderless custom-chrome windows.
+            var fac_raw: ?*anyopaque = null;
+            if (sc.lpVtbl.GetParent(@ptrCast(sc), &IID_IDXGIFactory, &fac_raw) >= 0) {
+                if (fac_raw) |raw| {
+                    const factory: *IDXGIFactory = @ptrCast(@alignCast(raw));
+                    defer factory.release();
+                    _ = factory.lpVtbl.MakeWindowAssociation(@ptrCast(factory), hwnd, DXGI_MWA_NO_ALT_ENTER);
+                }
+            }
+
             // Premultiplied alpha blend state (ONE, INV_SRC_ALPHA, ADD)
             var blend_desc = D3D11_BLEND_DESC{};
             blend_desc.RenderTarget[0].BlendEnable = 1;
@@ -923,21 +1026,26 @@ const Win32Impl = struct {
             if (dev.lpVtbl.CreateBlendState(@ptrCast(dev), &blend_desc, &blend_state) < 0 or blend_state == null) {
                 return error.D3D11BlendStateFailed;
             }
+            errdefer if (!handed_off) blend_state.?.release();
 
             const raster_desc = D3D11_RASTERIZER_DESC{};
             var raster_state: ?*ID3D11RasterizerState = null;
             if (dev.lpVtbl.CreateRasterizerState(@ptrCast(dev), &raster_desc, &raster_state) < 0 or raster_state == null) {
                 return error.D3D11RasterizerStateFailed;
             }
+            errdefer if (!handed_off) raster_state.?.release();
 
             const samp_desc = D3D11_SAMPLER_DESC{};
             var sampler_state: ?*ID3D11SamplerState = null;
             if (dev.lpVtbl.CreateSamplerState(@ptrCast(dev), &samp_desc, &sampler_state) < 0 or sampler_state == null) {
                 return error.D3D11SamplerStateFailed;
             }
+            errdefer if (!handed_off) sampler_state.?.release();
 
             const view_cb = try createConstantBuffer(dev, @sizeOf(shaders.ViewportUniforms));
+            errdefer if (!handed_off) view_cb.release();
             const path_cb = try createConstantBuffer(dev, @sizeOf(shaders.PathUniforms));
+            errdefer if (!handed_off) path_cb.release();
 
             var self = Backend{
                 .allocator = allocator,
@@ -954,6 +1062,7 @@ const Win32Impl = struct {
                 .path_cb = path_cb,
                 .path_layout = undefined,
             };
+            handed_off = true;
             errdefer self.deinitPartial();
 
             try self.createRenderTarget();
@@ -1023,6 +1132,8 @@ const Win32Impl = struct {
             self.stage_mono.deinit(self.allocator);
             self.stage_poly.deinit(self.allocator);
             self.stage_underlines.deinit(self.allocator);
+            self.mono_shadow.deinit(self.allocator);
+            self.poly_shadow.deinit(self.allocator);
             self.path_layout.release();
             self.deinitPartial();
         }
@@ -1070,7 +1181,11 @@ const Win32Impl = struct {
                 r.release();
                 self.rtv = null;
             }
-            if (self.swap_chain.lpVtbl.ResizeBuffers(@ptrCast(self.swap_chain), 0, w, h, DXGI_FORMAT_UNKNOWN, 0) < 0) {
+            const hr = self.swap_chain.lpVtbl.ResizeBuffers(@ptrCast(self.swap_chain), 0, w, h, DXGI_FORMAT_UNKNOWN, 0);
+            if (hr == DXGI_ERROR_DEVICE_REMOVED or hr == DXGI_ERROR_DEVICE_RESET) {
+                return error.DeviceLost;
+            }
+            if (hr < 0) {
                 return error.D3D11ResizeBuffersFailed;
             }
             self.width = w;
@@ -1080,8 +1195,26 @@ const Win32Impl = struct {
 
         pub fn uploadAtlas(self: *Backend, upload: gpu_mod.AtlasUpload) !void {
             switch (upload.kind) {
-                .monochrome => try self.mono_atlas.upload(self.device, self.ctx, upload.width, upload.height, DXGI_FORMAT_R8_UNORM, 1, upload.pixels),
-                .polychrome => try self.poly_atlas.upload(self.device, self.ctx, upload.width, upload.height, DXGI_FORMAT_R8G8B8A8_UNORM, 4, upload.pixels),
+                .monochrome => {
+                    try self.mono_atlas.upload(self.device, self.ctx, upload.width, upload.height, DXGI_FORMAT_R8_UNORM, 1, upload.pixels);
+                    const n = @as(usize, upload.width) * @as(usize, upload.height);
+                    if (n > 0 and upload.pixels.len >= n) {
+                        self.mono_shadow.clearRetainingCapacity();
+                        self.mono_shadow.appendSlice(self.allocator, upload.pixels[0..n]) catch {};
+                        self.mono_shadow_w = upload.width;
+                        self.mono_shadow_h = upload.height;
+                    }
+                },
+                .polychrome => {
+                    try self.poly_atlas.upload(self.device, self.ctx, upload.width, upload.height, DXGI_FORMAT_R8G8B8A8_UNORM, 4, upload.pixels);
+                    const n = @as(usize, upload.width) * @as(usize, upload.height) * 4;
+                    if (n > 0 and upload.pixels.len >= n) {
+                        self.poly_shadow.clearRetainingCapacity();
+                        self.poly_shadow.appendSlice(self.allocator, upload.pixels[0..n]) catch {};
+                        self.poly_shadow_w = upload.width;
+                        self.poly_shadow_h = upload.height;
+                    }
+                },
             }
             self.atlas_uploads += 1;
         }
@@ -1136,7 +1269,11 @@ const Win32Impl = struct {
             const rtv = self.rtv orelse return;
             const dc = self.ctx;
             const cc = scene.clear_color;
-            const clear_rgba = [4]f32{ cc.r * cc.a, cc.g * cc.a, cc.b * cc.a, cc.a };
+            const ca = std.math.clamp(types.sanitizeFloat(cc.a, 1.0), 0.0, 1.0);
+            const cr = std.math.clamp(types.sanitizeFloat(cc.r, 0.0), 0.0, 1.0);
+            const cg = std.math.clamp(types.sanitizeFloat(cc.g, 0.0), 0.0, 1.0);
+            const cb = std.math.clamp(types.sanitizeFloat(cc.b, 0.0), 0.0, 1.0);
+            const clear_rgba = [4]f32{ cr * ca, cg * ca, cb * ca, ca };
 
             const rtvs = [_]?*ID3D11RenderTargetView{rtv};
             dc.lpVtbl.OMSetRenderTargets(@ptrCast(dc), 1, &rtvs, null);
@@ -1224,20 +1361,29 @@ const Win32Impl = struct {
                         const cbs = [_]?*ID3D11Buffer{self.path_cb};
                         dc.lpVtbl.VSSetConstantBuffers(@ptrCast(dc), 0, 1, &cbs);
                         dc.lpVtbl.PSSetConstantBuffers(@ptrCast(dc), 0, 1, &cbs);
+                        const total_verts: u32 = @intCast(@min(scene.path_vertices.items.len, std.math.maxInt(u32)));
                         for (scene.paths.items[p_start..p_end]) |p| {
+                            if (p.vertex_start >= total_verts) continue;
+                            const draw_count = @min(p.vertex_count, total_verts - p.vertex_start);
+                            if (draw_count < 3) continue;
                             const pu = shaders.PathUniforms{
                                 .viewport_size = .{ @floatFromInt(self.width), @floatFromInt(self.height) },
                                 .scale_factor = self.scale_factor,
                                 .content_mask = .{
-                                    p.content_mask.bounds.origin.x,
-                                    p.content_mask.bounds.origin.y,
-                                    p.content_mask.bounds.size.width,
-                                    p.content_mask.bounds.size.height,
+                                    types.sanitizeFloat(p.content_mask.bounds.origin.x, 0.0),
+                                    types.sanitizeFloat(p.content_mask.bounds.origin.y, 0.0),
+                                    types.sanitizeNonNeg(p.content_mask.bounds.size.width),
+                                    types.sanitizeNonNeg(p.content_mask.bounds.size.height),
                                 },
-                                .color = .{ p.color.r, p.color.g, p.color.b, p.color.a },
+                                .color = .{
+                                    std.math.clamp(types.sanitizeFloat(p.color.r, 0.0), 0.0, 1.0),
+                                    std.math.clamp(types.sanitizeFloat(p.color.g, 0.0), 0.0, 1.0),
+                                    std.math.clamp(types.sanitizeFloat(p.color.b, 0.0), 0.0, 1.0),
+                                    std.math.clamp(types.sanitizeFloat(p.color.a, 0.0), 0.0, 1.0),
+                                },
                             };
                             try self.updateConstantBuffer(self.path_cb, std.mem.asBytes(&pu));
-                            dc.lpVtbl.Draw(@ptrCast(dc), p.vertex_count, p.vertex_start);
+                            dc.lpVtbl.Draw(@ptrCast(dc), draw_count, p.vertex_start);
                         }
                     },
                 }
@@ -1269,7 +1415,11 @@ const Win32Impl = struct {
         }
 
         pub fn present(self: *Backend) !void {
-            _ = self.swap_chain.lpVtbl.Present(@ptrCast(self.swap_chain), 1, 0);
+            const hr = self.swap_chain.lpVtbl.Present(@ptrCast(self.swap_chain), 1, 0);
+            if (hr == DXGI_ERROR_DEVICE_REMOVED or hr == DXGI_ERROR_DEVICE_RESET) {
+                return error.DeviceLost;
+            }
+            if (hr < 0) return error.D3D11PresentFailed;
             self.frames_presented += 1;
         }
 
@@ -1367,6 +1517,8 @@ const Win32Impl = struct {
     // ------------------------------------------------------------------------
 
     var active_hwnd: ?HWND = null;
+    var active_state: ?*WindowState = null;
+    var active_cursor: types.CursorStyle = .arrow;
 
     pub fn minimizeActiveWindow() void {
         if (active_hwnd) |hwnd| _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -1382,10 +1534,31 @@ const Win32Impl = struct {
         if (active_hwnd) |hwnd| _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
     }
 
+    fn cursorResourceId(style: types.CursorStyle) usize {
+        return switch (style) {
+            .arrow => IDC_ARROW,
+            .pointer => IDC_HAND,
+            .ibeam => IDC_IBEAM,
+            .resize_ew => IDC_SIZEWE,
+            .resize_ns => IDC_SIZENS,
+        };
+    }
+
+    pub fn setCursorStyle(style: types.CursorStyle) void {
+        const changed = (active_cursor != style);
+        active_cursor = style;
+        if (active_state) |st| {
+            st.cursor_style = style;
+        }
+        if (changed) {
+            _ = SetCursor(LoadCursorW(null, cursorResourceId(style)));
+        }
+    }
+
     const WindowState = struct {
         allocator: std.mem.Allocator,
         hwnd: HWND,
-        d3d: Backend,
+        d3d: ?Backend,
         scale_factor: f32,
         custom_titlebar: bool,
         titlebar_height: f32,
@@ -1394,12 +1567,81 @@ const Win32Impl = struct {
         callback: FrameCallback,
         high_surrogate: u16 = 0,
         cursor_style: types.CursorStyle = .arrow,
+        captured_buttons: u8 = 0,
+        tracking_mouse_leave: bool = false,
+
+        fn recoverDevice(self: *WindowState) void {
+            var mono_buf: std.ArrayList(u8) = .empty;
+            var mono_w: u32 = 0;
+            var mono_h: u32 = 0;
+            var poly_buf: std.ArrayList(u8) = .empty;
+            var poly_w: u32 = 0;
+            var poly_h: u32 = 0;
+            defer mono_buf.deinit(self.allocator);
+            defer poly_buf.deinit(self.allocator);
+
+            if (self.d3d) |*old| {
+                mono_buf = old.mono_shadow;
+                mono_w = old.mono_shadow_w;
+                mono_h = old.mono_shadow_h;
+                old.mono_shadow = .empty;
+                poly_buf = old.poly_shadow;
+                poly_w = old.poly_shadow_w;
+                poly_h = old.poly_shadow_h;
+                old.poly_shadow = .empty;
+                old.deinit();
+                self.d3d = null;
+            }
+
+            var rc: RECT = .{ .left = 0, .top = 0, .right = 1, .bottom = 1 };
+            _ = GetClientRect(self.hwnd, &rc);
+            const pw: u32 = @max(1, @as(u32, @intCast(@max(1, rc.right - rc.left))));
+            const ph: u32 = @max(1, @as(u32, @intCast(@max(1, rc.bottom - rc.top))));
+            var fresh = Backend.init(self.allocator, self.hwnd, pw, ph, self.scale_factor) catch return;
+            if (mono_buf.items.len > 0 and mono_w > 0 and mono_h > 0) {
+                fresh.uploadAtlas(.{
+                    .kind = .monochrome,
+                    .generation = 0,
+                    .width = mono_w,
+                    .height = mono_h,
+                    .pixels = mono_buf.items,
+                }) catch {};
+            }
+            if (poly_buf.items.len > 0 and poly_w > 0 and poly_h > 0) {
+                fresh.uploadAtlas(.{
+                    .kind = .polychrome,
+                    .generation = 0,
+                    .width = poly_w,
+                    .height = poly_h,
+                    .pixels = poly_buf.items,
+                }) catch {};
+            }
+            self.d3d = fresh;
+            _ = InvalidateRect(self.hwnd, null, 0);
+        }
 
         fn dispatch(self: *WindowState, event: ?types.InputEvent) void {
-            const needs_repaint = self.callback(self.userdata, self.d3d.gpu(), event) catch false;
+            if (self.d3d == null) self.recoverDevice();
+            const d3d_ptr = &(self.d3d orelse return);
+            const needs_repaint = self.callback(self.userdata, d3d_ptr.gpu(), event) catch |err| {
+                if (err == error.DeviceLost or err == error.D3D11MapFailed) {
+                    self.recoverDevice();
+                }
+                return;
+            };
             if (needs_repaint) {
                 _ = InvalidateRect(self.hwnd, null, 0);
             }
+        }
+
+        fn beginButtonCapture(self: *WindowState, bit: u8) void {
+            if (self.captured_buttons == 0) _ = SetCapture(self.hwnd);
+            self.captured_buttons |= bit;
+        }
+
+        fn endButtonCapture(self: *WindowState, bit: u8) void {
+            self.captured_buttons &= ~bit;
+            if (self.captured_buttons == 0) _ = ReleaseCapture();
         }
     };
 
@@ -1436,21 +1678,36 @@ const Win32Impl = struct {
         _ = extend_fn(hwnd, &margins);
     }
 
-    fn queryScaleFactor(hwnd: HWND) f32 {
+    fn queryWindowDpi(hwnd: HWND) UINT {
         // Prefer Win10+ per-monitor GetDpiForWindow for accurate multi-monitor HiDPI scaling.
         if (GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("user32.dll"))) |u32_mod| {
             const FnType = *const fn (HWND) callconv(.winapi) UINT;
             if (GetProcAddress(u32_mod, "GetDpiForWindow")) |raw| {
                 const get_dpi: FnType = @ptrCast(@alignCast(raw));
                 const dpi = get_dpi(hwnd);
-                if (dpi >= 48 and dpi <= 960) return @as(f32, @floatFromInt(dpi)) / 96.0;
+                if (dpi >= 48 and dpi <= 960) return dpi;
             }
         }
-        const hdc = GetDC(hwnd) orelse return 1.0;
+        const hdc = GetDC(hwnd) orelse return 96;
         defer _ = ReleaseDC(hwnd, hdc);
         const dpi = GetDeviceCaps(hdc, LOGPIXELSX);
-        if (dpi <= 0) return 1.0;
-        return @as(f32, @floatFromInt(dpi)) / 96.0;
+        if (dpi <= 0) return 96;
+        return @intCast(dpi);
+    }
+
+    fn getSystemMetricsForDpi(nIndex: INT, dpi: UINT) INT {
+        if (GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("user32.dll"))) |u32_mod| {
+            const FnType = *const fn (INT, UINT) callconv(.winapi) INT;
+            if (GetProcAddress(u32_mod, "GetSystemMetricsForDpi")) |raw| {
+                const get_metrics_dpi: FnType = @ptrCast(@alignCast(raw));
+                return get_metrics_dpi(nIndex, dpi);
+            }
+        }
+        return GetSystemMetrics(nIndex);
+    }
+
+    fn queryScaleFactor(hwnd: HWND) f32 {
+        return @as(f32, @floatFromInt(queryWindowDpi(hwnd))) / 96.0;
     }
 
     fn queryModifiers() types.KeyModifiers {
@@ -1500,12 +1757,24 @@ const Win32Impl = struct {
         const himc = ImmGetContext(hwnd) orelse return;
         defer _ = ImmReleaseContext(hwnd, himc);
         const byte_len = ImmGetCompositionStringW(himc, flag, null, 0);
-        if (byte_len <= 0) return;
+        if (byte_len <= 0) {
+            if (!is_commit) st.dispatch(.{ .ime_preedit = "" });
+            return;
+        }
         const u16_count: usize = @intCast(@divTrunc(byte_len, 2));
+        if (u16_count == 0) {
+            if (!is_commit) st.dispatch(.{ .ime_preedit = "" });
+            return;
+        }
         const wide = st.allocator.alloc(u16, u16_count) catch return;
         defer st.allocator.free(wide);
-        _ = ImmGetCompositionStringW(himc, flag, wide.ptr, @intCast(byte_len));
-        const utf8 = std.unicode.utf16LeToUtf8Alloc(st.allocator, wide) catch return;
+        const got = ImmGetCompositionStringW(himc, flag, wide.ptr, @intCast(byte_len));
+        if (got <= 0) {
+            if (!is_commit) st.dispatch(.{ .ime_preedit = "" });
+            return;
+        }
+        const actual_u16: usize = @min(u16_count, @as(usize, @intCast(@divTrunc(got, 2))));
+        const utf8 = utf16LeLossyToUtf8Alloc(st.allocator, wide[0..actual_u16]) catch return;
         defer st.allocator.free(utf8);
         if (is_commit) {
             st.dispatch(.{ .ime_commit = utf8 });
@@ -1526,11 +1795,14 @@ const Win32Impl = struct {
                     if (s.custom_titlebar and wp != 0) {
                         if (IsZoomed(hwnd) != 0) {
                             const rect_ptr: *RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
-                            const pad = GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
-                            rect_ptr.left += pad;
-                            rect_ptr.top += pad;
-                            rect_ptr.right -= pad;
-                            rect_ptr.bottom -= pad;
+                            const dpi = queryWindowDpi(hwnd);
+                            const pad_border = getSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                            const pad_x = getSystemMetricsForDpi(SM_CXFRAME, dpi) + pad_border;
+                            const pad_y = getSystemMetricsForDpi(SM_CYFRAME, dpi) + pad_border;
+                            rect_ptr.left += pad_x;
+                            rect_ptr.top += pad_y;
+                            rect_ptr.right -= pad_x;
+                            rect_ptr.bottom -= pad_y;
                         }
                         return 0;
                     }
@@ -1563,9 +1835,16 @@ const Win32Impl = struct {
                                 if (on_bottom) return HTBOTTOM;
                             }
 
+                            var pt = POINT{ .x = sx, .y = sy };
+                            _ = ScreenToClient(hwnd, &pt);
+                            var cr: RECT = undefined;
+                            const client_w: i32 = if (GetClientRect(hwnd, &cr) != 0) (cr.right - cr.left) else w;
                             const tb_h: i32 = @intFromFloat(s.titlebar_height * s.scale_factor);
-                            const drag_w: i32 = @intFromFloat(s.titlebar_drag_left * s.scale_factor);
-                            if (ry >= 0 and ry < tb_h and rx >= 0 and rx < drag_w) {
+                            const drag_w: i32 = @min(
+                                @as(i32, @intFromFloat(s.titlebar_drag_left * s.scale_factor)),
+                                @divTrunc(@max(0, client_w), 2),
+                            );
+                            if (pt.y >= 0 and pt.y < tb_h and pt.x >= 0 and pt.x < drag_w) {
                                 return HTCAPTION;
                             }
                             return HTCLIENT;
@@ -1583,7 +1862,11 @@ const Win32Impl = struct {
                     if (wp == 1) return 0; // SIZE_MINIMIZED
                     const phys_w: u32 = @max(1, @as(u32, @truncate(@as(usize, @bitCast(lp)) & 0xFFFF)));
                     const phys_h: u32 = @max(1, @as(u32, @truncate((@as(usize, @bitCast(lp)) >> 16) & 0xFFFF)));
-                    s.d3d.resize(phys_w, phys_h, s.scale_factor) catch {};
+                    if (s.d3d) |*d3d| {
+                        d3d.resize(phys_w, phys_h, s.scale_factor) catch |err| {
+                            if (err == error.DeviceLost) s.recoverDevice();
+                        };
+                    }
                     s.dispatch(.{ .resize = .{
                         .size = .{
                             .width = @as(f32, @floatFromInt(phys_w)) / s.scale_factor,
@@ -1597,52 +1880,91 @@ const Win32Impl = struct {
                 WM_DPICHANGED => {
                     const new_dpi: u32 = @truncate(wp & 0xFFFF);
                     if (new_dpi > 0) s.scale_factor = @as(f32, @floatFromInt(new_dpi)) / 96.0;
-                    var rc: RECT = undefined;
-                    if (GetClientRect(hwnd, &rc) != 0) {
-                        const pw: u32 = @max(1, @as(u32, @intCast(@max(1, rc.right - rc.left))));
-                        const ph: u32 = @max(1, @as(u32, @intCast(@max(1, rc.bottom - rc.top))));
-                        s.d3d.resize(pw, ph, s.scale_factor) catch {};
-                        s.dispatch(.{ .resize = .{
-                            .size = .{
-                                .width = @as(f32, @floatFromInt(pw)) / s.scale_factor,
-                                .height = @as(f32, @floatFromInt(ph)) / s.scale_factor,
-                            },
-                            .scale_factor = s.scale_factor,
-                        } });
+                    if (lp != 0) {
+                        const sug: *const RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
+                        _ = SetWindowPos(
+                            hwnd,
+                            null,
+                            sug.left,
+                            sug.top,
+                            @max(1, sug.right - sug.left),
+                            @max(1, sug.bottom - sug.top),
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
                     }
-                    _ = InvalidateRect(hwnd, null, 0);
+                    const needs_manual_sync = if (s.d3d) |d3d| (d3d.scale_factor != s.scale_factor) else true;
+                    if (needs_manual_sync) {
+                        var rc: RECT = undefined;
+                        if (GetClientRect(hwnd, &rc) != 0) {
+                            const pw: u32 = @max(1, @as(u32, @intCast(@max(1, rc.right - rc.left))));
+                            const ph: u32 = @max(1, @as(u32, @intCast(@max(1, rc.bottom - rc.top))));
+                            if (s.d3d) |*d3d| {
+                                d3d.resize(pw, ph, s.scale_factor) catch |err| {
+                                    if (err == error.DeviceLost) s.recoverDevice();
+                                };
+                            }
+                            s.dispatch(.{ .resize = .{
+                                .size = .{
+                                    .width = @as(f32, @floatFromInt(pw)) / s.scale_factor,
+                                    .height = @as(f32, @floatFromInt(ph)) / s.scale_factor,
+                                },
+                                .scale_factor = s.scale_factor,
+                            } });
+                        }
+                        _ = InvalidateRect(hwnd, null, 0);
+                    }
                     return 0;
                 },
                 WM_MOUSEMOVE => {
+                    if (!s.tracking_mouse_leave) {
+                        var tme = TRACKMOUSEEVENT{ .dwFlags = TME_LEAVE, .hwndTrack = hwnd };
+                        if (TrackMouseEvent(&tme) != 0) s.tracking_mouse_leave = true;
+                    }
                     s.dispatch(.{ .mouse_move = .{ .pos = lparamPoint(lp, s.scale_factor), .modifiers = queryModifiers() } });
                     return 0;
                 },
+                WM_MOUSELEAVE => {
+                    s.tracking_mouse_leave = false;
+                    s.dispatch(.{ .mouse_move = .{ .pos = .{ .x = -1.0, .y = -1.0 }, .modifiers = queryModifiers() } });
+                    return 0;
+                },
                 WM_LBUTTONDOWN => {
+                    s.beginButtonCapture(1);
                     s.dispatch(.{ .mouse_down = .{ .pos = lparamPoint(lp, s.scale_factor), .button = .left, .click_count = 1, .modifiers = queryModifiers() } });
                     return 0;
                 },
                 WM_LBUTTONDBLCLK => {
+                    s.beginButtonCapture(1);
                     s.dispatch(.{ .mouse_down = .{ .pos = lparamPoint(lp, s.scale_factor), .button = .left, .click_count = 2, .modifiers = queryModifiers() } });
                     return 0;
                 },
                 WM_LBUTTONUP => {
+                    s.endButtonCapture(1);
                     s.dispatch(.{ .mouse_up = .{ .pos = lparamPoint(lp, s.scale_factor), .button = .left, .modifiers = queryModifiers() } });
                     return 0;
                 },
                 WM_RBUTTONDOWN => {
+                    s.beginButtonCapture(2);
                     s.dispatch(.{ .mouse_down = .{ .pos = lparamPoint(lp, s.scale_factor), .button = .right, .click_count = 1, .modifiers = queryModifiers() } });
                     return 0;
                 },
                 WM_RBUTTONUP => {
+                    s.endButtonCapture(2);
                     s.dispatch(.{ .mouse_up = .{ .pos = lparamPoint(lp, s.scale_factor), .button = .right, .modifiers = queryModifiers() } });
                     return 0;
                 },
                 WM_MBUTTONDOWN => {
+                    s.beginButtonCapture(4);
                     s.dispatch(.{ .mouse_down = .{ .pos = lparamPoint(lp, s.scale_factor), .button = .middle, .click_count = 1, .modifiers = queryModifiers() } });
                     return 0;
                 },
                 WM_MBUTTONUP => {
+                    s.endButtonCapture(4);
                     s.dispatch(.{ .mouse_up = .{ .pos = lparamPoint(lp, s.scale_factor), .button = .middle, .modifiers = queryModifiers() } });
+                    return 0;
+                },
+                WM_CAPTURECHANGED => {
+                    s.captured_buttons = 0;
                     return 0;
                 },
                 WM_MOUSEWHEEL, WM_MOUSEHWHEEL => {
@@ -1663,7 +1985,7 @@ const Win32Impl = struct {
                     } });
                     return 0;
                 },
-                WM_KEYDOWN, WM_SYSKEYDOWN => {
+                WM_KEYDOWN => {
                     const mapped = mapVirtualKey(@truncate(wp));
                     if (mapped.key != .unknown) {
                         s.dispatch(.{ .key_down = .{
@@ -1672,6 +1994,23 @@ const Win32Impl = struct {
                             .modifiers = queryModifiers(),
                         } });
                     }
+                    return 0;
+                },
+                WM_SYSKEYDOWN => {
+                    // Forward all system keys to DefWindowProcW so Alt+F4, Alt+Space, and F10 work natively.
+                    const mapped = mapVirtualKey(@truncate(wp));
+                    if (mapped.key != .unknown) {
+                        s.dispatch(.{ .key_down = .{
+                            .key = mapped.key,
+                            .codepoint = mapped.cp,
+                            .modifiers = queryModifiers(),
+                        } });
+                    }
+                    return DefWindowProcW(hwnd_opt, msg, wp, lp);
+                },
+                WM_SYSCHAR => {
+                    // Keep Alt+Space opening the Win32 system menu; suppress default beep on other Alt+keys.
+                    if (wp == VK_SPACE) return DefWindowProcW(hwnd_opt, msg, wp, lp);
                     return 0;
                 },
                 WM_CHAR => {
@@ -1701,9 +2040,24 @@ const Win32Impl = struct {
                     return 0;
                 },
                 WM_IME_COMPOSITION => {
-                    const flags: DWORD = @truncate(@as(usize, @bitCast(lp)));
+                    const raw_lp: usize = @bitCast(lp);
+                    const flags: DWORD = @truncate(raw_lp);
+                    if (flags == 0) {
+                        s.dispatch(.{ .ime_preedit = "" });
+                        return 0;
+                    }
                     if ((flags & GCS_COMPSTR) != 0) dispatchImeString(s, hwnd, GCS_COMPSTR, false);
-                    if ((flags & GCS_RESULTSTR) != 0) dispatchImeString(s, hwnd, GCS_RESULTSTR, true);
+                    if ((flags & GCS_RESULTSTR) != 0) {
+                        dispatchImeString(s, hwnd, GCS_RESULTSTR, true);
+                        // Do NOT forward GCS_RESULTSTR to DefWindowProcW, which would synthesize
+                        // duplicate WM_IME_CHAR -> WM_CHAR events for the already-committed string.
+                        return 0;
+                    }
+                    // Strip GCS_COMPSTR so the default IME window does not draw a duplicate floating preedit.
+                    return DefWindowProcW(hwnd_opt, msg, wp, @bitCast(raw_lp & ~@as(usize, GCS_COMPSTR)));
+                },
+                WM_IME_ENDCOMPOSITION => {
+                    s.dispatch(.{ .ime_preedit = "" });
                     return DefWindowProcW(hwnd_opt, msg, wp, lp);
                 },
                 WM_SETFOCUS => {
@@ -1716,14 +2070,7 @@ const Win32Impl = struct {
                 },
                 WM_SETCURSOR => {
                     if ((lp & 0xFFFF) == HTCLIENT) {
-                        const cid: usize = switch (s.cursor_style) {
-                            .arrow => IDC_ARROW,
-                            .pointer => IDC_HAND,
-                            .ibeam => IDC_IBEAM,
-                            .resize_ew => IDC_SIZEWE,
-                            .resize_ns => IDC_SIZENS,
-                        };
-                        _ = SetCursor(LoadCursorW(null, cid));
+                        _ = SetCursor(LoadCursorW(null, cursorResourceId(s.cursor_style)));
                         return 1;
                     }
                 },
@@ -1758,7 +2105,9 @@ const Win32Impl = struct {
             .hCursor = LoadCursorW(null, IDC_ARROW),
             .lpszClassName = class_name,
         };
-        if (RegisterClassExW(&wc) == 0) return error.Win32RegisterClassFailed;
+        if (RegisterClassExW(&wc) == 0 and GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            return error.Win32RegisterClassFailed;
+        }
 
         const title_w = try std.unicode.utf8ToUtf16LeAllocZ(allocator, config.title);
         defer allocator.free(title_w);
@@ -1780,6 +2129,7 @@ const Win32Impl = struct {
             hinst,
             null,
         ) orelse return error.Win32CreateWindowFailed;
+        errdefer _ = DestroyWindow(hwnd);
 
         if (config.dark_titlebar) enableDarkTitlebar(hwnd);
         if (config.custom_titlebar) enableCustomTitlebarFrame(hwnd);
@@ -1802,10 +2152,16 @@ const Win32Impl = struct {
             .titlebar_drag_left = config.titlebar_drag_left,
             .userdata = userdata,
             .callback = callback,
+            .cursor_style = active_cursor,
         };
-        defer state.d3d.deinit();
+        defer if (state.d3d) |*d3d| d3d.deinit();
         active_hwnd = hwnd;
-        defer active_hwnd = null;
+        active_state = &state;
+        defer {
+            active_state = null;
+            active_hwnd = null;
+            active_cursor = .arrow;
+        }
         _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, @bitCast(@intFromPtr(&state)));
         defer _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
 
@@ -1816,7 +2172,7 @@ const Win32Impl = struct {
         _ = GetClientRect(hwnd, &client);
         const phys_w: u32 = @max(1, @as(u32, @intCast(@max(1, client.right - client.left))));
         const phys_h: u32 = @max(1, @as(u32, @intCast(@max(1, client.bottom - client.top))));
-        try state.d3d.resize(phys_w, phys_h, scale);
+        if (state.d3d) |*d3d| try d3d.resize(phys_w, phys_h, scale);
 
         // Initial resize notification + first paint.
         state.dispatch(.{ .resize = .{
@@ -1839,14 +2195,17 @@ const Win32Impl = struct {
     }
 
     pub fn getClipboardText(allocator: std.mem.Allocator) !?[]u8 {
-        if (OpenClipboard(null) == 0) return null;
+        if (OpenClipboard(active_hwnd) == 0) return null;
         defer _ = CloseClipboard();
         const handle = GetClipboardData(CF_UNICODETEXT) orelse return null;
+        const max_units = GlobalSize(@ptrCast(handle)) / @sizeOf(u16);
+        if (max_units == 0) return null;
         const raw = GlobalLock(@ptrCast(handle)) orelse return null;
         defer _ = GlobalUnlock(@ptrCast(handle));
-        const wide_z: [*:0]const u16 = @ptrCast(@alignCast(raw));
-        const wide_slice = std.mem.span(wide_z);
-        return try std.unicode.utf16LeToUtf8Alloc(allocator, wide_slice);
+        const wide_all: [*]const u16 = @ptrCast(@alignCast(raw));
+        var len: usize = 0;
+        while (len < max_units and wide_all[len] != 0) : (len += 1) {}
+        return try utf16LeLossyToUtf8Alloc(allocator, wide_all[0..len]);
     }
 
     pub fn setClipboardText(text: []const u8) !void {
@@ -1858,7 +2217,7 @@ const Win32Impl = struct {
             utf16_len += if (cp < 0x10000) 1 else 2;
         }
 
-        if (OpenClipboard(null) == 0) return error.ClipboardOpenFailed;
+        if (OpenClipboard(active_hwnd) == 0) return error.ClipboardOpenFailed;
         defer _ = CloseClipboard();
         _ = EmptyClipboard();
 
@@ -1894,6 +2253,17 @@ const Win32Impl = struct {
 
 test "d3d11_win32 compiles cleanly on host and exposes stable cross-platform surface" {
     try std.testing.expectEqual(builtin.os.tag == .windows, is_supported);
+    // setCursorStyle must be callable on all platforms (no-op on non-Windows).
+    setCursorStyle(.ibeam);
+    setCursorStyle(.pointer);
+    setCursorStyle(.arrow);
+
+    // Lossy UTF-16LE decoder tolerates valid surrogates (U+1F600) and unpaired high/low surrogates (-> U+FFFD).
+    const sample = [_]u16{ 'A', 0x65E5, 0xD83D, 0xDE00, 0xD800, '!', 0xDC00, 'Z' };
+    const decoded = try utf16LeLossyToUtf8Alloc(std.testing.allocator, &sample);
+    defer std.testing.allocator.free(decoded);
+    try std.testing.expectEqualStrings("A\xE6\x97\xA5\xF0\x9F\x98\x80\xEF\xBF\xBD!\xEF\xBF\xBDZ", decoded);
+
     if (!is_supported) {
         var stub = D3D11Gpu{};
         const g = stub.gpu();
@@ -1912,5 +2282,6 @@ test "d3d11_win32 compiles cleanly on host and exposes stable cross-platform sur
         _ = &run;
         _ = &getClipboardText;
         _ = &setClipboardText;
+        _ = &setCursorStyle;
     }
 }

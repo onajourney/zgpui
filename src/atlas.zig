@@ -16,8 +16,13 @@ pub const Error = error{
 pub const Config = struct {
     mono_width: u32 = 1024,
     mono_height: u32 = 1024,
+    mono_max_width: u32 = 4096,
+    mono_max_height: u32 = 4096,
     poly_width: u32 = 512,
     poly_height: u32 = 512,
+    poly_max_width: u32 = 2048,
+    poly_max_height: u32 = 2048,
+    allow_grow: bool = true,
 };
 
 pub const BuiltinIcon = enum(u8) {
@@ -49,6 +54,8 @@ pub const AtlasStats = struct {
     poly_used_y: u32,
     mono_overflows: u32,
     poly_overflows: u32,
+    mono_needs_reset: bool = false,
+    poly_needs_reset: bool = false,
 };
 
 const Shelf = struct {
@@ -67,17 +74,31 @@ const Plane = struct {
     bpp: u32,
     width: u32,
     height: u32,
+    max_width: u32,
+    max_height: u32,
+    allow_grow: bool,
     pixels: []u8,
     shelves: std.ArrayList(Shelf) = .empty,
     next_y: u16 = 1,
     dirty: bool = false,
+    needs_reset: bool = false,
     generation: u32 = 1,
     overflows: u32 = 0,
     tile_count: usize = 0,
 
-    fn init(allocator: std.mem.Allocator, kind: AtlasKind, raw_w: u32, raw_h: u32) Error!Plane {
+    fn init(
+        allocator: std.mem.Allocator,
+        kind: AtlasKind,
+        raw_w: u32,
+        raw_h: u32,
+        raw_max_w: u32,
+        raw_max_h: u32,
+        allow_grow: bool,
+    ) Error!Plane {
         const w = std.math.clamp(raw_w, 16, 8192);
         const h = std.math.clamp(raw_h, 16, 8192);
+        const max_w = if (allow_grow) @max(w, std.math.clamp(raw_max_w, 16, 8192)) else w;
+        const max_h = if (allow_grow) @max(h, std.math.clamp(raw_max_h, 16, 8192)) else h;
         const bpp: u32 = if (kind == .monochrome) 1 else 4;
         const total_bytes = @as(usize, w) * @as(usize, h) * @as(usize, bpp);
         const pixels = try allocator.alloc(u8, total_bytes);
@@ -87,6 +108,9 @@ const Plane = struct {
             .bpp = bpp,
             .width = w,
             .height = h,
+            .max_width = max_w,
+            .max_height = max_h,
+            .allow_grow = allow_grow,
             .pixels = pixels,
             .dirty = true,
         };
@@ -98,40 +122,108 @@ const Plane = struct {
         self.* = undefined;
     }
 
-    fn resetForOverflow(self: *Plane) void {
+    fn reset(self: *Plane, count_as_overflow: bool) void {
         @memset(self.pixels, 0);
         self.shelves.clearRetainingCapacity();
         self.next_y = 1;
         self.generation +|= 1;
-        self.overflows +|= 1;
+        if (count_as_overflow) self.overflows +|= 1;
         self.tile_count = 0;
+        self.needs_reset = false;
         self.dirty = true;
+    }
+
+    /// Grow the atlas plane in place (height or width, doubling up to `max_width`/`max_height`)
+    /// while preserving every existing tile at its exact `(x, y)` pixel coordinates.
+    /// Does NOT bump `generation` because all already-emitted `Scene` sprites remain valid.
+    fn growFor(self: *Plane, allocator: std.mem.Allocator, w: u16, h: u16) Error!bool {
+        if (!self.allow_grow) return false;
+        if (self.width >= self.max_width and self.height >= self.max_height) return false;
+
+        const need_w = @as(u32, w) + 2 > self.width;
+        const need_h = @as(u32, h) + 2 > self.height;
+
+        const grow_height = if (need_w and self.width < self.max_width)
+            false
+        else if (need_h and self.height < self.max_height)
+            true
+        else if (self.height < self.max_height and (self.height <= self.width or self.width >= self.max_width))
+            true
+        else if (self.width < self.max_width)
+            false
+        else
+            true;
+
+        if (grow_height) {
+            const new_h: u32 = @min(self.max_height, self.height * 2);
+            if (new_h == self.height) return false;
+            const row_bytes = @as(usize, self.width) * @as(usize, self.bpp);
+            const new_px = try allocator.alloc(u8, row_bytes * @as(usize, new_h));
+            @memcpy(new_px[0..self.pixels.len], self.pixels);
+            @memset(new_px[self.pixels.len..], 0);
+            allocator.free(self.pixels);
+            self.pixels = new_px;
+            self.height = new_h;
+            self.dirty = true;
+            return true;
+        } else {
+            const new_w: u32 = @min(self.max_width, self.width * 2);
+            if (new_w == self.width) return false;
+            const old_stride = @as(usize, self.width) * @as(usize, self.bpp);
+            const new_stride = @as(usize, new_w) * @as(usize, self.bpp);
+            const new_px = try allocator.alloc(u8, new_stride * @as(usize, self.height));
+            @memset(new_px, 0);
+            for (0..self.height) |row| {
+                const src_off = row * old_stride;
+                const dst_off = row * new_stride;
+                @memcpy(new_px[dst_off .. dst_off + old_stride], self.pixels[src_off .. src_off + old_stride]);
+            }
+            allocator.free(self.pixels);
+            self.pixels = new_px;
+            self.width = new_w;
+            self.dirty = true;
+            return true;
+        }
     }
 
     const AllocResult = struct {
         x: u16,
         y: u16,
-        overflowed: bool,
+        deferred: bool,
     };
 
     fn allocRect(self: *Plane, allocator: std.mem.Allocator, w: u16, h: u16) Error!AllocResult {
-        if (w == 0 or h == 0) return .{ .x = 0, .y = 0, .overflowed = false };
+        if (w == 0 or h == 0) return .{ .x = 0, .y = 0, .deferred = false };
         // Reserve 1px gutter border around all edges to prevent bilinear bleed.
-        if (@as(u32, w) + 2 > self.width or @as(u32, h) + 2 > self.height) {
+        if (@as(u32, w) + 2 > self.max_width or @as(u32, h) + 2 > self.max_height) {
             return error.TileTooLarge;
         }
 
-        if (self.tryPlaceOnExistingShelf(w, h)) |pos| {
-            return .{ .x = pos.x, .y = pos.y, .overflowed = false };
-        }
-        if (try self.tryNewShelf(allocator, w, h)) |pos| {
-            return .{ .x = pos.x, .y = pos.y, .overflowed = false };
+        if (@as(u32, w) + 2 <= self.width and @as(u32, h) + 2 <= self.height) {
+            if (self.tryPlaceOnExistingShelf(w, h)) |pos| {
+                return .{ .x = pos.x, .y = pos.y, .deferred = false };
+            }
+            if (try self.tryNewShelf(allocator, w, h)) |pos| {
+                return .{ .x = pos.x, .y = pos.y, .deferred = false };
+            }
         }
 
-        // Atlas full: cleanly bump generation, wipe shelves/pixels, and re-pack.
-        self.resetForOverflow();
-        const pos = (try self.tryNewShelf(allocator, w, h)) orelse return error.TileTooLarge;
-        return .{ .x = pos.x, .y = pos.y, .overflowed = true };
+        // Grow in place while preserving existing tile coordinates and pixels.
+        while (try self.growFor(allocator, w, h)) {
+            if (@as(u32, w) + 2 <= self.width and @as(u32, h) + 2 <= self.height) {
+                if (self.tryPlaceOnExistingShelf(w, h)) |pos| {
+                    return .{ .x = pos.x, .y = pos.y, .deferred = false };
+                }
+                if (try self.tryNewShelf(allocator, w, h)) |pos| {
+                    return .{ .x = pos.x, .y = pos.y, .deferred = false };
+                }
+            }
+        }
+
+        // At max capacity: NEVER wipe existing tile pixels mid-frame while earlier Scene sprites
+        // reference them. Mark reset pending for `beginFrame()` and return a deferred empty tile.
+        self.needs_reset = true;
+        return .{ .x = 0, .y = 0, .deferred = true };
     }
 
     fn tryPlaceOnExistingShelf(self: *Plane, w: u16, h: u16) ?struct { x: u16, y: u16 } {
@@ -210,9 +302,25 @@ pub const GlyphAtlas = struct {
     }
 
     pub fn initWithConfig(allocator: std.mem.Allocator, cfg: Config) Error!GlyphAtlas {
-        var mono = try Plane.init(allocator, .monochrome, cfg.mono_width, cfg.mono_height);
+        var mono = try Plane.init(
+            allocator,
+            .monochrome,
+            cfg.mono_width,
+            cfg.mono_height,
+            cfg.mono_max_width,
+            cfg.mono_max_height,
+            cfg.allow_grow,
+        );
         errdefer mono.deinit(allocator);
-        var poly = try Plane.init(allocator, .polychrome, cfg.poly_width, cfg.poly_height);
+        var poly = try Plane.init(
+            allocator,
+            .polychrome,
+            cfg.poly_width,
+            cfg.poly_height,
+            cfg.poly_max_width,
+            cfg.poly_max_height,
+            cfg.allow_grow,
+        );
         errdefer poly.deinit(allocator);
         return .{
             .allocator = allocator,
@@ -228,11 +336,43 @@ pub const GlyphAtlas = struct {
         self.poly.deinit(self.allocator);
     }
 
+    /// Execute any deferred overflow reset cleanly at a frame boundary (before any sprites
+    /// for the new frame are emitted). Zero-cost no-op in steady state.
+    pub fn beginFrame(self: *GlyphAtlas) void {
+        if (self.mono.needs_reset) {
+            self.mono.reset(true);
+            self.glyphs.clearRetainingCapacity();
+        }
+        if (self.poly.needs_reset) {
+            self.poly.reset(true);
+            self.icons.clearRetainingCapacity();
+        }
+    }
+
+    /// True if a capped plane overflowed during the current frame and needs a follow-up frame
+    /// (starting with `beginFrame()`) to reset and rasterize deferred entries.
+    pub fn needsRedrawAfterOverflow(self: *const GlyphAtlas) bool {
+        return self.mono.needs_reset or self.poly.needs_reset;
+    }
+
+    /// Immediately clear all cached monochrome glyphs and reclaim pixel space (e.g. on font reload).
+    /// Must only be called outside active scene paint.
+    pub fn resetMonochrome(self: *GlyphAtlas) void {
+        if (self.mono.tile_count == 0 and self.glyphs.count() == 0 and !self.mono.needs_reset) {
+            return;
+        }
+        self.mono.reset(false);
+        self.glyphs.clearRetainingCapacity();
+    }
+
     pub fn getGlyph(self: *const GlyphAtlas, key: GlyphKey) ?AtlasTile {
         return self.glyphs.get(key);
     }
 
-    /// Pack and cache a monochrome R8 glyph bitmap. Handles atlas overflow cleanly by bumping generation.
+    /// Pack and cache a monochrome R8 glyph bitmap.
+    /// Grows the atlas in place when permitted (preserving all existing pixel coordinates).
+    /// When at capacity, defers reset to `beginFrame()` and returns an empty tile so earlier
+    /// sprites in the current `Scene` are never corrupted.
     pub fn insertGlyph(
         self: *GlyphAtlas,
         key: GlyphKey,
@@ -261,8 +401,17 @@ pub const GlyphAtlas = struct {
         if (r8_pixels.len < expected) return error.InvalidPixelBuffer;
 
         const placed = try self.mono.allocRect(self.allocator, width, height);
-        if (placed.overflowed) {
-            self.glyphs.clearRetainingCapacity();
+        if (placed.deferred) {
+            return .{
+                .atlas = .monochrome,
+                .generation = self.mono.generation,
+                .x = 0,
+                .y = 0,
+                .width = 0,
+                .height = 0,
+                .bearing_x = bearing_x,
+                .bearing_y = bearing_y,
+            };
         }
         try self.mono.blit(placed.x, placed.y, width, height, r8_pixels);
 
@@ -297,8 +446,17 @@ pub const GlyphAtlas = struct {
         if (rgba_pixels.len < expected) return error.InvalidPixelBuffer;
 
         const placed = try self.poly.allocRect(self.allocator, width, height);
-        if (placed.overflowed) {
-            self.icons.clearRetainingCapacity();
+        if (placed.deferred) {
+            return .{
+                .atlas = .polychrome,
+                .generation = self.poly.generation,
+                .x = 0,
+                .y = 0,
+                .width = 0,
+                .height = 0,
+                .bearing_x = 0,
+                .bearing_y = 0,
+            };
         }
         try self.poly.blit(placed.x, placed.y, width, height, rgba_pixels);
 
@@ -330,8 +488,15 @@ pub const GlyphAtlas = struct {
         rasterizeBuiltinIcon(icon, size, pixels);
 
         const placed = try self.poly.allocRect(self.allocator, size, size);
-        if (placed.overflowed) {
-            self.icons.clearRetainingCapacity();
+        if (placed.deferred) {
+            return .{
+                .atlas = .polychrome,
+                .generation = self.poly.generation,
+                .x = 0,
+                .y = 0,
+                .width = 0,
+                .height = 0,
+            };
         }
         try self.poly.blit(placed.x, placed.y, size, size, pixels);
 
@@ -375,6 +540,8 @@ pub const GlyphAtlas = struct {
             .poly_used_y = self.poly.next_y,
             .mono_overflows = self.mono.overflows,
             .poly_overflows = self.poly.overflows,
+            .mono_needs_reset = self.mono.needs_reset,
+            .poly_needs_reset = self.poly.needs_reset,
         };
     }
 };
@@ -605,27 +772,65 @@ test "atlas shelf packing, gutter padding, dirty tracking, and polychrome icons"
     try std.testing.expect(alpha_sum > 2000);
 }
 
-test "atlas small 64x64 overflow cleanly bumps generation without crashes or leaks" {
+test "atlas small 64x64 fixed-cap overflow defers reset to beginFrame without mid-frame pixel corruption" {
     const alloc = std.testing.allocator;
     var atlas = try GlyphAtlas.initWithConfig(alloc, .{
         .mono_width = 64,
         .mono_height = 64,
         .poly_width = 64,
         .poly_height = 64,
+        .allow_grow = false,
     });
     defer atlas.deinit();
 
-    var pix: [10 * 10]u8 = @splat(255);
+    // First tile has distinctive pixel value 0xAB at (1, 1).
+    var pix_first: [10 * 10]u8 = @splat(0xAB);
+    const first_key = GlyphKey{ .font_id = .mono, .codepoint = 'A', .size_quarter_px = 56 };
+    const first_tile = try atlas.insertGlyph(first_key, 10, 10, 0, 9, &pix_first);
+    try std.testing.expectEqual(@as(u16, 1), first_tile.x);
+    try std.testing.expectEqual(@as(u16, 1), first_tile.y);
+    const gen_initial = first_tile.generation;
+
+    // Insert 60 more tiles in the SAME frame -> overflows 64x64 cap, MUST NOT corrupt (1,1) or bump gen!
+    var pix_other: [10 * 10]u8 = @splat(0x55);
+    var saw_deferred = false;
+    for (0..60) |i| {
+        const key = GlyphKey{
+            .font_id = .mono,
+            .codepoint = @intCast(66 + i),
+            .size_quarter_px = 56,
+        };
+        const tile = try atlas.insertGlyph(key, 10, 10, 0, 9, &pix_other);
+        try std.testing.expectEqual(gen_initial, tile.generation);
+        if (tile.width == 0) saw_deferred = true;
+    }
+    try std.testing.expect(saw_deferred);
+    try std.testing.expect(atlas.needsRedrawAfterOverflow());
+    try std.testing.expectEqual(gen_initial, atlas.stats().mono_generation);
+    // Verify every single pixel of the first tile at (1, 1) is 100% intact!
+    for (0..10) |r| {
+        for (0..10) |c| {
+            const idx = (first_tile.y + r) * atlas.mono.width + (first_tile.x + c);
+            try std.testing.expectEqual(@as(u8, 0xAB), atlas.mono.pixels[idx]);
+        }
+    }
+
+    // Across multiple frames with beginFrame(), overflows cleanly reset and bump generation.
     var last_gen: u32 = atlas.stats().mono_generation;
     var saw_bump = false;
-
     for (0..300) |i| {
+        atlas.beginFrame();
         const key = GlyphKey{
             .font_id = .mono,
             .codepoint = @intCast(32 + i),
             .size_quarter_px = 56,
         };
-        const tile = try atlas.insertGlyph(key, 10, 10, 0, 9, &pix);
+        var tile = try atlas.insertGlyph(key, 10, 10, 0, 9, &pix_other);
+        if (tile.width == 0 and atlas.needsRedrawAfterOverflow()) {
+            atlas.beginFrame();
+            tile = try atlas.insertGlyph(key, 10, 10, 0, 9, &pix_other);
+        }
+        try std.testing.expect(tile.width == 10 and tile.height == 10);
         try std.testing.expect(tile.x + tile.width < 64);
         try std.testing.expect(tile.y + tile.height < 64);
         if (tile.generation > last_gen) {
@@ -635,4 +840,44 @@ test "atlas small 64x64 overflow cleanly bumps generation without crashes or lea
     }
     try std.testing.expect(saw_bump);
     try std.testing.expect(atlas.stats().mono_overflows >= 5);
+}
+
+test "atlas in-place growth preserves existing tile coordinates and pixels with zero generation bumps" {
+    const alloc = std.testing.allocator;
+    var atlas = try GlyphAtlas.initWithConfig(alloc, .{
+        .mono_width = 64,
+        .mono_height = 64,
+        .mono_max_width = 256,
+        .mono_max_height = 256,
+        .allow_grow = true,
+    });
+    defer atlas.deinit();
+
+    var pix_first: [10 * 10]u8 = @splat(0xCD);
+    const t0 = try atlas.insertGlyph(.{ .font_id = .sans, .codepoint = 'A', .size_quarter_px = 56 }, 10, 10, 0, 9, &pix_first);
+    const gen0 = t0.generation;
+
+    // Insert 120 tiles in a single frame -> forces BOTH height and width growth (64x64 -> 64x128 -> 128x128 -> 128x256 -> 256x256).
+    var pix_fill: [10 * 10]u8 = @splat(0x77);
+    for (0..120) |i| {
+        const key = GlyphKey{ .font_id = .sans, .codepoint = @intCast(66 + i), .size_quarter_px = 56 };
+        const t = try atlas.insertGlyph(key, 10, 10, 0, 9, &pix_fill);
+        try std.testing.expectEqual(@as(u16, 10), t.width);
+        try std.testing.expectEqual(@as(u16, 10), t.height);
+        try std.testing.expectEqual(gen0, t.generation);
+    }
+
+    const st = atlas.stats();
+    try std.testing.expect(st.mono_height > 64);
+    try std.testing.expect(st.mono_width > 64);
+    try std.testing.expectEqual(gen0, st.mono_generation);
+    try std.testing.expect(!atlas.needsRedrawAfterOverflow());
+
+    // First tile's pixels MUST still be intact at its exact original (t0.x, t0.y) after both height & width growths!
+    for (0..10) |r| {
+        for (0..10) |c| {
+            const idx = (t0.y + r) * st.mono_width + (t0.x + c);
+            try std.testing.expectEqual(@as(u8, 0xCD), atlas.mono.pixels[idx]);
+        }
+    }
 }

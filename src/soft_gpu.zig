@@ -210,14 +210,14 @@ pub const SoftGpu = struct {
         }
     }
 
-    /// Encode current framebuffer to an in-memory PNG slice (caller frees with `allocator`).
+    /// Encode current premultiplied framebuffer to an in-memory straight-RGBA PNG slice (caller frees with `allocator`).
     pub fn encodePng(self: *const SoftGpu, allocator: std.mem.Allocator) ![]u8 {
-        return png.encodeRgba(allocator, self.width, self.height, self.pixels.items);
+        return png.encodePremulRgba(allocator, self.width, self.height, self.pixels.items);
     }
 
-    /// Encode current framebuffer as PNG and write it to `path` via `std.Io`.
+    /// Encode current premultiplied framebuffer as straight-RGBA PNG and write it to `path` via `std.Io`.
     pub fn writePng(self: *const SoftGpu, io: std.Io, path: []const u8) !void {
-        return png.writeRgbaFile(self.allocator, io, path, self.width, self.height, self.pixels.items);
+        return png.writePremulRgbaFile(self.allocator, io, path, self.width, self.height, self.pixels.items);
     }
 
     // ------------------------------------------------------------------------

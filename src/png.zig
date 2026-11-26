@@ -28,12 +28,34 @@ pub const PngInfo = struct {
     idat_bytes: usize,
 };
 
-/// Zero-dependency pure-Zig RGBA8 PNG encoder using RFC 2083 Sub filter + zlib deflate.
+/// Zero-dependency pure-Zig straight RGBA8 PNG encoder using RFC 2083 Sub filter + zlib deflate.
 pub fn encodeRgba(
     allocator: std.mem.Allocator,
     width: u32,
     height: u32,
     rgba_pixels: []const u8,
+) EncodeError![]u8 {
+    return encodeRgbaInternal(allocator, width, height, rgba_pixels, false);
+}
+
+/// Encode a premultiplied RGBA8 framebuffer to RFC 2083 straight RGBA8 PNG (un-premultiplying per scanline).
+pub fn encodePremulRgba(
+    allocator: std.mem.Allocator,
+    width: u32,
+    height: u32,
+    premul_pixels: []const u8,
+) EncodeError![]u8 {
+    return encodeRgbaInternal(allocator, width, height, premul_pixels, true);
+}
+
+const max_idat_chunk_len: usize = 1 << 30; // <= 2^31-1 PNG chunk length limit
+
+fn encodeRgbaInternal(
+    allocator: std.mem.Allocator,
+    width: u32,
+    height: u32,
+    rgba_pixels: []const u8,
+    unpremultiply: bool,
 ) EncodeError![]u8 {
     if (width == 0 or height == 0) return error.InvalidDimensions;
 
@@ -57,10 +79,37 @@ pub fn encodeRgba(
 
     const filtered_row = try allocator.alloc(u8, row_bytes + 1);
     defer allocator.free(filtered_row);
+    const straight_row: []u8 = if (unpremultiply) try allocator.alloc(u8, row_bytes) else &.{};
+    defer if (unpremultiply) allocator.free(straight_row);
 
     var y: usize = 0;
     while (y < height) : (y += 1) {
-        const src = rgba_pixels[y * row_bytes .. (y + 1) * row_bytes];
+        const raw_src = rgba_pixels[y * row_bytes .. (y + 1) * row_bytes];
+        const src: []const u8 = if (unpremultiply) blk: {
+            var p: usize = 0;
+            while (p < row_bytes) : (p += 4) {
+                const a: u32 = raw_src[p + 3];
+                if (a == 255) {
+                    straight_row[p + 0] = raw_src[p + 0];
+                    straight_row[p + 1] = raw_src[p + 1];
+                    straight_row[p + 2] = raw_src[p + 2];
+                    straight_row[p + 3] = 255;
+                } else if (a == 0) {
+                    straight_row[p + 0] = 0;
+                    straight_row[p + 1] = 0;
+                    straight_row[p + 2] = 0;
+                    straight_row[p + 3] = 0;
+                } else {
+                    const half_a = a >> 1;
+                    straight_row[p + 0] = @intCast(@min(@as(u32, 255), (@as(u32, raw_src[p + 0]) * 255 + half_a) / a));
+                    straight_row[p + 1] = @intCast(@min(@as(u32, 255), (@as(u32, raw_src[p + 1]) * 255 + half_a) / a));
+                    straight_row[p + 2] = @intCast(@min(@as(u32, 255), (@as(u32, raw_src[p + 2]) * 255 + half_a) / a));
+                    straight_row[p + 3] = @intCast(a);
+                }
+            }
+            break :blk straight_row;
+        } else raw_src;
+
         filtered_row[0] = 1; // Filter type 1: Sub (bpp = 4 for 8-bit RGBA)
         var i: usize = 0;
         while (i < 4 and i < row_bytes) : (i += 1) {
@@ -75,8 +124,9 @@ pub fn encodeRgba(
 
     const compressed = zlib_out.written();
 
-    // 2. Assemble PNG container: signature + IHDR + IDAT + IEND.
-    const total_cap = 8 + (12 + 13) + (12 + compressed.len) + 12;
+    // 2. Assemble PNG container: signature + IHDR + chunked IDAT(s) + IEND.
+    const idat_chunks: usize = @max(@as(usize, 1), (compressed.len + max_idat_chunk_len - 1) / max_idat_chunk_len);
+    const total_cap = 8 + (12 + 13) + (12 * idat_chunks + compressed.len) + 12;
     var out: std.ArrayList(u8) = try .initCapacity(allocator, total_cap);
     errdefer out.deinit(allocator);
 
@@ -93,8 +143,17 @@ pub fn encodeRgba(
     ihdr[12] = 0; // interlace = none
     try appendChunk(allocator, &out, "IHDR", &ihdr);
 
-    // IDAT
-    try appendChunk(allocator, &out, "IDAT", compressed);
+    // IDAT (split at <= 1 GiB per chunk to guarantee RFC 2083 2^31-1 compliance)
+    if (compressed.len == 0) {
+        try appendChunk(allocator, &out, "IDAT", &.{});
+    } else {
+        var idat_off: usize = 0;
+        while (idat_off < compressed.len) {
+            const end = @min(compressed.len, idat_off + max_idat_chunk_len);
+            try appendChunk(allocator, &out, "IDAT", compressed[idat_off..end]);
+            idat_off = end;
+        }
+    }
 
     // IEND
     try appendChunk(allocator, &out, "IEND", &.{});
@@ -112,6 +171,23 @@ pub fn writeRgbaFile(
     rgba_pixels: []const u8,
 ) !void {
     const png_bytes = try encodeRgba(allocator, width, height, rgba_pixels);
+    defer allocator.free(png_bytes);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = png_bytes,
+    });
+}
+
+/// Encode premultiplied RGBA8 framebuffer to straight RGBA8 PNG and write to `path` via `std.Io`.
+pub fn writePremulRgbaFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    width: u32,
+    height: u32,
+    premul_pixels: []const u8,
+) !void {
+    const png_bytes = try encodePremulRgba(allocator, width, height, premul_pixels);
     defer allocator.free(png_bytes);
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = path,
@@ -272,4 +348,34 @@ test "png rejects invalid dimensions and mismatched lengths" {
     try std.testing.expectError(error.InvalidDimensions, encodeRgba(alloc, 0, 10, &.{}));
     try std.testing.expectError(error.InvalidDimensions, encodeRgba(alloc, 10, 0, &.{}));
     try std.testing.expectError(error.InvalidBufferLength, encodeRgba(alloc, 4, 4, "short"));
+}
+
+test "png encodePremulRgba un-premultiplies translucent pixels into RFC 2083 straight RGBA" {
+    const alloc = std.testing.allocator;
+    // 2x1 premultiplied framebuffer: [50% white = (128,128,128,128), transparent = (0,0,0,0)]
+    const premul = [_]u8{ 128, 128, 128, 128, 0, 0, 0, 0 };
+    const encoded = try encodePremulRgba(alloc, 2, 1, &premul);
+    defer alloc.free(encoded);
+
+    const info = try verifyPngChunks(encoded);
+    try std.testing.expectEqual(@as(u32, 2), info.width);
+    try std.testing.expectEqual(@as(u32, 1), info.height);
+
+    const idat_len = std.mem.readInt(u32, encoded[8 + 25 ..][0..4], .big);
+    const idat_payload = encoded[8 + 25 + 8 ..][0..idat_len];
+    var reader: std.Io.Reader = .fixed(idat_payload);
+    const dec_buf = try alloc.alloc(u8, std.compress.flate.max_window_len);
+    defer alloc.free(dec_buf);
+    var decomp: std.compress.flate.Decompress = .init(&reader, .zlib, dec_buf);
+    var inflated: std.Io.Writer.Allocating = .init(alloc);
+    defer inflated.deinit();
+    _ = try decomp.reader.streamRemaining(&inflated.writer);
+
+    const raw = inflated.written();
+    try std.testing.expectEqual(@as(usize, 9), raw.len); // 1 filter byte + 8 RGBA bytes
+    var recon: [8]u8 = undefined;
+    for (0..8) |i| {
+        recon[i] = if (i < 4) raw[1 + i] else raw[1 + i] +% recon[i - 4];
+    }
+    try std.testing.expectEqual([8]u8{ 255, 255, 255, 128, 0, 0, 0, 0 }, recon);
 }

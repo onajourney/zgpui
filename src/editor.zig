@@ -19,25 +19,37 @@ pub const SelectionRange = struct {
     end: usize,
 };
 
-const HistorySnapshot = struct {
-    text: []u8,
-    anchor: usize,
-    head: usize,
+const EditRecord = struct {
+    offset: usize,
+    removed: []u8,
+    inserted: std.ArrayList(u8) = .empty,
+    before_anchor: usize,
+    before_head: usize,
+    after_anchor: usize,
+    after_head: usize,
+
+    fn deinit(self: *EditRecord, allocator: std.mem.Allocator) void {
+        if (self.removed.len > 0) allocator.free(self.removed);
+        self.inserted.deinit(allocator);
+    }
 };
 
 const DEFAULT_MAX_UNDO: usize = 128;
+const MAX_COALESCE_BYTES: usize = 4096;
 
 /// Unicode-correct editable text buffer with UTF-8 sanitization, cursor/selection,
-/// IME preedit/commit, bounded undo/redo history, diagnostic spans, and keystroke dispatch.
+/// IME preedit/commit, bounded O(edit) delta undo/redo history, diagnostic spans, and keystroke dispatch.
 pub const TextEditor = struct {
     allocator: std.mem.Allocator,
     buf: std.ArrayList(u8) = .empty,
     anchor: usize = 0,
     head: usize = 0,
+    goal_col: ?usize = null,
+    can_coalesce: bool = false,
 
     ime_buf: std.ArrayList(u8) = .empty,
-    undo_stack: std.ArrayList(HistorySnapshot) = .empty,
-    redo_stack: std.ArrayList(HistorySnapshot) = .empty,
+    undo_stack: std.ArrayList(EditRecord) = .empty,
+    redo_stack: std.ArrayList(EditRecord) = .empty,
     max_undo: usize = DEFAULT_MAX_UNDO,
 
     diagnostics: std.ArrayList(Diagnostic) = .empty,
@@ -71,21 +83,43 @@ pub const TextEditor = struct {
         return self.buf.items.len;
     }
 
+    /// Total heap bytes currently retained by undo + redo delta history (metadata + delta payload).
+    pub fn undoHistoryBytes(self: *const TextEditor) usize {
+        var total: usize = (self.undo_stack.capacity + self.redo_stack.capacity) * @sizeOf(EditRecord);
+        for (self.undo_stack.items) |rec| {
+            total += rec.removed.len + rec.inserted.capacity;
+        }
+        for (self.redo_stack.items) |rec| {
+            total += rec.removed.len + rec.inserted.capacity;
+        }
+        return total;
+    }
+
     /// Replace full buffer content (UTF-8 sanitized), clearing undo/redo and placing cursor at end.
     pub fn setText(self: *TextEditor, str: []const u8) !void {
         self.clearStack(&self.undo_stack);
         self.clearStack(&self.redo_stack);
         self.buf.clearRetainingCapacity();
         self.ime_buf.clearRetainingCapacity();
+        self.anchor = 0;
+        self.head = 0;
+        self.goal_col = null;
+        self.can_coalesce = false;
+        errdefer {
+            self.anchor = self.buf.items.len;
+            self.head = self.buf.items.len;
+            self.clampDiagnostics();
+        }
         try appendSanitizedUtf8(self.allocator, &self.buf, str);
         self.anchor = self.buf.items.len;
         self.head = self.buf.items.len;
         self.clampDiagnostics();
     }
 
-    /// 0-based (line, column-in-scalars) position of cursor `head`.
+    /// 0-based (line, column-in-graphemes) position of cursor `head`.
     pub fn cursorLineCol(self: *const TextEditor) struct { line: usize, col: usize } {
-        const s = self.buf.items[0..@min(self.head, self.buf.items.len)];
+        const clamped_head = @min(self.head, self.buf.items.len);
+        const s = self.buf.items[0..clamped_head];
         var line: usize = 0;
         var line_start: usize = 0;
         for (s, 0..) |b, i| {
@@ -94,7 +128,7 @@ pub const TextEditor = struct {
                 line_start = i + 1;
             }
         }
-        return .{ .line = line, .col = countScalars(s[line_start..]) };
+        return .{ .line = line, .col = countGraphemes(self.buf.items, line_start, clamped_head) };
     }
 
     pub fn hasSelection(self: *const TextEditor) bool {
@@ -112,21 +146,27 @@ pub const TextEditor = struct {
         return self.buf.items[r.start..r.end];
     }
 
-    /// Move cursor to `byte_idx` snapped safely to a valid UTF-8 codepoint boundary.
+    /// Move cursor to `byte_idx` snapped safely to a valid extended grapheme cluster boundary.
     pub fn setCursor(self: *TextEditor, byte_idx: usize, extend_selection: bool) void {
-        const snapped = snapToBoundary(self.buf.items, byte_idx);
+        const snapped = snapToGraphemeBoundary(self.buf.items, byte_idx);
         self.head = snapped;
         if (!extend_selection) {
             self.anchor = snapped;
         }
+        self.goal_col = null;
+        self.can_coalesce = false;
     }
 
     pub fn selectAll(self: *TextEditor) void {
         self.anchor = 0;
         self.head = self.buf.items.len;
+        self.goal_col = null;
+        self.can_coalesce = false;
     }
 
     pub fn moveLeft(self: *TextEditor, extend_selection: bool) void {
+        self.goal_col = null;
+        self.can_coalesce = false;
         if (!extend_selection and self.hasSelection()) {
             const r = self.selectionRange();
             self.head = r.start;
@@ -138,6 +178,8 @@ pub const TextEditor = struct {
     }
 
     pub fn moveRight(self: *TextEditor, extend_selection: bool) void {
+        self.goal_col = null;
+        self.can_coalesce = false;
         if (!extend_selection and self.hasSelection()) {
             const r = self.selectionRange();
             self.head = r.end;
@@ -149,17 +191,19 @@ pub const TextEditor = struct {
     }
 
     pub fn moveWordLeft(self: *TextEditor, extend_selection: bool) void {
+        self.goal_col = null;
+        self.can_coalesce = false;
         var pos = self.head;
-        // Skip non-word chars backward
+        // Skip non-word grapheme clusters backward
         while (pos > 0) {
-            const prev = prevScalarBoundary(self.buf.items, pos);
+            const prev = prevGraphemeBoundary(self.buf.items, pos);
             const cp = decodeScalarAt(self.buf.items, prev);
             if (isWordChar(cp)) break;
             pos = prev;
         }
-        // Skip word chars backward
+        // Skip word grapheme clusters backward
         while (pos > 0) {
-            const prev = prevScalarBoundary(self.buf.items, pos);
+            const prev = prevGraphemeBoundary(self.buf.items, pos);
             const cp = decodeScalarAt(self.buf.items, prev);
             if (!isWordChar(cp)) break;
             pos = prev;
@@ -169,76 +213,79 @@ pub const TextEditor = struct {
     }
 
     pub fn moveWordRight(self: *TextEditor, extend_selection: bool) void {
+        self.goal_col = null;
+        self.can_coalesce = false;
         const s = self.buf.items;
         var pos = self.head;
-        // Skip non-word chars forward
+        // Skip non-word grapheme clusters forward
         while (pos < s.len) {
             const cp = decodeScalarAt(s, pos);
             if (isWordChar(cp)) break;
-            pos = nextScalarBoundary(s, pos);
+            pos = nextGraphemeBoundary(s, pos);
         }
-        // Skip word chars forward
+        // Skip word grapheme clusters forward
         while (pos < s.len) {
             const cp = decodeScalarAt(s, pos);
             if (!isWordChar(cp)) break;
-            pos = nextScalarBoundary(s, pos);
+            pos = nextGraphemeBoundary(s, pos);
         }
         self.head = pos;
         if (!extend_selection) self.anchor = self.head;
     }
 
     pub fn moveHome(self: *TextEditor, extend_selection: bool) void {
+        self.goal_col = null;
+        self.can_coalesce = false;
         const s = self.buf.items;
-        var pos = self.head;
-        while (pos > 0 and s[pos - 1] != '\n') {
-            pos -= 1;
-        }
-        self.head = snapToBoundary(s, pos);
+        self.head = snapToGraphemeBoundary(s, lineStartOf(s, self.head));
         if (!extend_selection) self.anchor = self.head;
     }
 
     pub fn moveEnd(self: *TextEditor, extend_selection: bool) void {
+        self.goal_col = null;
+        self.can_coalesce = false;
         const s = self.buf.items;
-        var pos = self.head;
-        while (pos < s.len and s[pos] != '\n') {
-            pos += 1;
-        }
-        self.head = snapToBoundary(s, pos);
+        self.head = snapToGraphemeBoundary(s, lineContentEnd(s, self.head));
         if (!extend_selection) self.anchor = self.head;
     }
 
     pub fn moveUp(self: *TextEditor, extend_selection: bool) void {
+        self.can_coalesce = false;
         const s = self.buf.items;
-        var line_start = self.head;
-        while (line_start > 0 and s[line_start - 1] != '\n') line_start -= 1;
-        const col_scalars = countScalars(s[line_start..self.head]);
+        const line_start = lineStartOf(s, self.head);
+        const col = self.goal_col orelse countGraphemes(s, line_start, self.head);
+        self.goal_col = col;
 
         if (line_start == 0) {
             self.head = 0;
         } else {
-            const prev_line_end = line_start - 1;
-            var prev_line_start = prev_line_end;
-            while (prev_line_start > 0 and s[prev_line_start - 1] != '\n') prev_line_start -= 1;
-            self.head = advanceScalars(s, prev_line_start, prev_line_end, col_scalars);
+            var prev_line_end = line_start - 1;
+            if (prev_line_end > 0 and s[prev_line_end - 1] == '\r') {
+                prev_line_end -= 1;
+            }
+            const prev_line_start = lineStartOf(s, prev_line_end);
+            self.head = advanceGraphemes(s, prev_line_start, prev_line_end, col);
         }
         if (!extend_selection) self.anchor = self.head;
     }
 
     pub fn moveDown(self: *TextEditor, extend_selection: bool) void {
+        self.can_coalesce = false;
         const s = self.buf.items;
-        var line_start = self.head;
-        while (line_start > 0 and s[line_start - 1] != '\n') line_start -= 1;
-        const col_scalars = countScalars(s[line_start..self.head]);
+        const line_start = lineStartOf(s, self.head);
+        const col = self.goal_col orelse countGraphemes(s, line_start, self.head);
+        self.goal_col = col;
 
-        var line_end = self.head;
-        while (line_end < s.len and s[line_end] != '\n') line_end += 1;
+        const line_end = lineContentEnd(s, self.head);
         if (line_end >= s.len) {
             self.head = s.len;
         } else {
-            const next_line_start = line_end + 1;
-            var next_line_end = next_line_start;
-            while (next_line_end < s.len and s[next_line_end] != '\n') next_line_end += 1;
-            self.head = advanceScalars(s, next_line_start, next_line_end, col_scalars);
+            const next_line_start = if (s[line_end] == '\r' and line_end + 1 < s.len and s[line_end + 1] == '\n')
+                line_end + 2
+            else
+                line_end + 1;
+            const next_line_end = lineContentEnd(s, next_line_start);
+            self.head = advanceGraphemes(s, next_line_start, next_line_end, col);
         }
         if (!extend_selection) self.anchor = self.head;
     }
@@ -251,27 +298,16 @@ pub const TextEditor = struct {
         defer clean.deinit(self.allocator);
         try appendSanitizedUtf8(self.allocator, &clean, str);
 
-        try self.pushUndo();
-        self.ime_buf.clearRetainingCapacity();
-
         const r = self.selectionRange();
         const removed_len = r.end - r.start;
-        try self.buf.replaceRange(self.allocator, r.start, removed_len, clean.items);
-        const new_pos = r.start + clean.items.len;
-        self.head = new_pos;
-        self.anchor = new_pos;
-        self.adjustDiagnosticsForEdit(r.start, removed_len, clean.items.len);
+        try self.applyEdit(r.start, removed_len, clean.items, true);
+        self.ime_buf.clearRetainingCapacity();
     }
 
     pub fn deleteSelection(self: *TextEditor) !bool {
         if (!self.hasSelection()) return false;
-        try self.pushUndo();
         const r = self.selectionRange();
-        const removed_len = r.end - r.start;
-        self.buf.replaceRangeAssumeCapacity(r.start, removed_len, &.{});
-        self.head = r.start;
-        self.anchor = r.start;
-        self.adjustDiagnosticsForEdit(r.start, removed_len, 0);
+        try self.applyEdit(r.start, r.end - r.start, &.{}, false);
         return true;
     }
 
@@ -281,13 +317,8 @@ pub const TextEditor = struct {
             return;
         }
         if (self.head == 0) return;
-        try self.pushUndo();
         const prev = prevGraphemeBoundary(self.buf.items, self.head);
-        const removed_len = self.head - prev;
-        self.buf.replaceRangeAssumeCapacity(prev, removed_len, &.{});
-        self.head = prev;
-        self.anchor = prev;
-        self.adjustDiagnosticsForEdit(prev, removed_len, 0);
+        try self.applyEdit(prev, self.head - prev, &.{}, false);
     }
 
     pub fn deleteForward(self: *TextEditor) !void {
@@ -296,12 +327,8 @@ pub const TextEditor = struct {
             return;
         }
         if (self.head >= self.buf.items.len) return;
-        try self.pushUndo();
         const next = nextGraphemeBoundary(self.buf.items, self.head);
-        const removed_len = next - self.head;
-        self.buf.replaceRangeAssumeCapacity(self.head, removed_len, &.{});
-        self.anchor = self.head;
-        self.adjustDiagnosticsForEdit(self.head, removed_len, 0);
+        try self.applyEdit(self.head, next - self.head, &.{}, false);
     }
 
     pub fn setImePreedit(self: *TextEditor, str: []const u8) !void {
@@ -330,45 +357,53 @@ pub const TextEditor = struct {
 
     pub fn undo(self: *TextEditor) !bool {
         if (self.undo_stack.items.len == 0) return false;
-        const prev_len = self.undo_stack.items[self.undo_stack.items.len - 1].text.len;
-        try self.buf.ensureTotalCapacity(self.allocator, prev_len);
+        const top = &self.undo_stack.items[self.undo_stack.items.len - 1];
+        const ins_len = top.inserted.items.len;
+        const rem_len = top.removed.len;
+        const new_buf_len = self.buf.items.len - ins_len + rem_len;
 
-        const cur_snap = try self.makeSnapshot();
-        errdefer self.allocator.free(cur_snap.text);
+        // Pre-reserve ALL allocations before mutating buffer or transferring ownership.
+        try self.buf.ensureTotalCapacity(self.allocator, new_buf_len);
+        if (self.redo_stack.items.len < self.max_undo) {
+            try self.redo_stack.ensureUnusedCapacity(self.allocator, 1);
+        }
 
-        try self.pushBounded(&self.redo_stack, cur_snap);
-        // No fallible operations after ownership transfer to `redo_stack`.
-        const prev = self.undo_stack.pop().?;
-        defer self.allocator.free(prev.text);
-
-        self.buf.clearRetainingCapacity();
-        self.buf.appendSliceAssumeCapacity(prev.text);
-        self.anchor = snapToBoundary(self.buf.items, prev.anchor);
-        self.head = snapToBoundary(self.buf.items, prev.head);
+        // Point of no return: strictly infallible!
+        const rec = self.undo_stack.pop().?;
+        self.buf.replaceRangeAssumeCapacity(rec.offset, ins_len, rec.removed);
+        self.adjustDiagnosticsForEdit(rec.offset, ins_len, rem_len);
+        self.anchor = snapToGraphemeBoundary(self.buf.items, rec.before_anchor);
+        self.head = snapToGraphemeBoundary(self.buf.items, rec.before_head);
         self.ime_buf.clearRetainingCapacity();
-        self.clampDiagnostics();
+        self.goal_col = null;
+        self.can_coalesce = false;
+        self.pushBoundedAssumeCapacity(&self.redo_stack, rec);
         return true;
     }
 
     pub fn redo(self: *TextEditor) !bool {
         if (self.redo_stack.items.len == 0) return false;
-        const next_len = self.redo_stack.items[self.redo_stack.items.len - 1].text.len;
-        try self.buf.ensureTotalCapacity(self.allocator, next_len);
+        const top = &self.redo_stack.items[self.redo_stack.items.len - 1];
+        const ins_len = top.inserted.items.len;
+        const rem_len = top.removed.len;
+        const new_buf_len = self.buf.items.len - rem_len + ins_len;
 
-        const cur_snap = try self.makeSnapshot();
-        errdefer self.allocator.free(cur_snap.text);
+        // Pre-reserve ALL allocations before mutating buffer or transferring ownership.
+        try self.buf.ensureTotalCapacity(self.allocator, new_buf_len);
+        if (self.undo_stack.items.len < self.max_undo) {
+            try self.undo_stack.ensureUnusedCapacity(self.allocator, 1);
+        }
 
-        try self.pushBounded(&self.undo_stack, cur_snap);
-        // No fallible operations after ownership transfer to `undo_stack`.
-        const next = self.redo_stack.pop().?;
-        defer self.allocator.free(next.text);
-
-        self.buf.clearRetainingCapacity();
-        self.buf.appendSliceAssumeCapacity(next.text);
-        self.anchor = snapToBoundary(self.buf.items, next.anchor);
-        self.head = snapToBoundary(self.buf.items, next.head);
+        // Point of no return: strictly infallible!
+        const rec = self.redo_stack.pop().?;
+        self.buf.replaceRangeAssumeCapacity(rec.offset, rem_len, rec.inserted.items);
+        self.adjustDiagnosticsForEdit(rec.offset, rem_len, ins_len);
+        self.anchor = snapToGraphemeBoundary(self.buf.items, rec.after_anchor);
+        self.head = snapToGraphemeBoundary(self.buf.items, rec.after_head);
         self.ime_buf.clearRetainingCapacity();
-        self.clampDiagnostics();
+        self.goal_col = null;
+        self.can_coalesce = false;
+        self.pushBoundedAssumeCapacity(&self.undo_stack, rec);
         return true;
     }
 
@@ -509,35 +544,80 @@ pub const TextEditor = struct {
         }
     }
 
-    fn makeSnapshot(self: *const TextEditor) !HistorySnapshot {
-        const copy = try self.allocator.dupe(u8, self.buf.items);
-        return .{
-            .text = copy,
-            .anchor = self.anchor,
-            .head = self.head,
-        };
-    }
+    fn applyEdit(self: *TextEditor, pos: usize, remove_len: usize, ins: []const u8, allow_coalesce: bool) !void {
+        const new_buf_len = self.buf.items.len - remove_len + ins.len;
+        try self.buf.ensureTotalCapacity(self.allocator, new_buf_len);
 
-    fn pushUndo(self: *TextEditor) !void {
-        const snap = try self.makeSnapshot();
-        errdefer self.allocator.free(snap.text);
-        self.clearStack(&self.redo_stack);
-        try self.pushBounded(&self.undo_stack, snap);
-    }
-
-    fn pushBounded(self: *TextEditor, stack: *std.ArrayList(HistorySnapshot), snap: HistorySnapshot) !void {
-        if (stack.items.len >= self.max_undo) {
-            const oldest = stack.orderedRemove(0);
-            self.allocator.free(oldest.text);
-            stack.appendAssumeCapacity(snap);
-            return;
+        const single_insert = allow_coalesce and remove_len == 0 and isCoalesceableInsert(ins);
+        if (single_insert and self.can_coalesce and self.undo_stack.items.len > 0) {
+            const last = &self.undo_stack.items[self.undo_stack.items.len - 1];
+            if (last.removed.len == 0 and
+                last.offset + last.inserted.items.len == pos and
+                last.inserted.items.len + ins.len <= MAX_COALESCE_BYTES)
+            {
+                try last.inserted.ensureUnusedCapacity(self.allocator, ins.len);
+                // Strictly infallible from here on.
+                self.buf.replaceRangeAssumeCapacity(pos, 0, ins);
+                last.inserted.appendSliceAssumeCapacity(ins);
+                self.head = pos + ins.len;
+                self.anchor = self.head;
+                last.after_anchor = self.anchor;
+                last.after_head = self.head;
+                self.adjustDiagnosticsForEdit(pos, 0, ins.len);
+                self.clearStack(&self.redo_stack);
+                self.goal_col = null;
+                return;
+            }
         }
-        try stack.append(self.allocator, snap);
+
+        const removed: []u8 = if (remove_len > 0)
+            try self.allocator.dupe(u8, self.buf.items[pos .. pos + remove_len])
+        else
+            &.{};
+        errdefer if (removed.len > 0) self.allocator.free(removed);
+
+        var inserted: std.ArrayList(u8) = .empty;
+        errdefer inserted.deinit(self.allocator);
+        if (ins.len > 0) {
+            try inserted.appendSlice(self.allocator, ins);
+        }
+
+        if (self.undo_stack.items.len < self.max_undo) {
+            try self.undo_stack.ensureUnusedCapacity(self.allocator, 1);
+        }
+
+        // Point of no return: strictly infallible!
+        const a0 = self.anchor;
+        const h0 = self.head;
+        self.buf.replaceRangeAssumeCapacity(pos, remove_len, ins);
+        self.head = pos + ins.len;
+        self.anchor = self.head;
+        self.adjustDiagnosticsForEdit(pos, remove_len, ins.len);
+        self.clearStack(&self.redo_stack);
+        self.pushBoundedAssumeCapacity(&self.undo_stack, .{
+            .offset = pos,
+            .removed = removed,
+            .inserted = inserted,
+            .before_anchor = a0,
+            .before_head = h0,
+            .after_anchor = self.anchor,
+            .after_head = self.head,
+        });
+        self.goal_col = null;
+        self.can_coalesce = single_insert;
     }
 
-    fn clearStack(self: *TextEditor, stack: *std.ArrayList(HistorySnapshot)) void {
-        for (stack.items) |snap| {
-            self.allocator.free(snap.text);
+    fn pushBoundedAssumeCapacity(self: *TextEditor, stack: *std.ArrayList(EditRecord), rec: EditRecord) void {
+        if (stack.items.len >= self.max_undo) {
+            var oldest = stack.orderedRemove(0);
+            oldest.deinit(self.allocator);
+        }
+        stack.appendAssumeCapacity(rec);
+    }
+
+    fn clearStack(self: *TextEditor, stack: *std.ArrayList(EditRecord)) void {
+        for (stack.items) |*rec| {
+            rec.deinit(self.allocator);
         }
         stack.clearRetainingCapacity();
     }
@@ -615,47 +695,188 @@ fn decodeScalarAt(s: []const u8, idx: usize) u21 {
     return std.unicode.utf8Decode(s[idx .. idx + seq_len]) catch 0xFFFD;
 }
 
+fn isRegionalIndicator(cp: u21) bool {
+    return cp >= 0x1F1E6 and cp <= 0x1F1FF;
+}
+
 fn isCombiningOrExtend(cp: u21) bool {
     return (cp >= 0x0300 and cp <= 0x036F) or // Combining Diacritical Marks
+        (cp >= 0x0483 and cp <= 0x0489) or // Cyrillic combining marks
+        (cp >= 0x0591 and cp <= 0x05C7) or // Hebrew points & accents
+        (cp >= 0x0610 and cp <= 0x061A) or // Arabic honorifics
+        (cp >= 0x064B and cp <= 0x065F) or // Arabic harakat
+        cp == 0x0670 or // Arabic letter superscript alef
+        (cp >= 0x06D6 and cp <= 0x06ED) or // Arabic Quranic marks
+        (cp >= 0x0900 and cp <= 0x0903) or // Devanagari signs
+        (cp >= 0x093A and cp <= 0x094F) or // Devanagari vowel signs & virama
+        (cp >= 0x0951 and cp <= 0x0957) or // Devanagari stress & vowel signs
+        (cp >= 0x0962 and cp <= 0x0963) or // Devanagari vocalic signs
+        cp == 0x0E31 or // Thai mai han-akat
+        (cp >= 0x0E34 and cp <= 0x0E3A) or // Thai combining vowels
+        (cp >= 0x0E47 and cp <= 0x0E4E) or // Thai tone & diacritic marks
         (cp >= 0x1AB0 and cp <= 0x1AFF) or // Combining Diacritical Marks Extended
         (cp >= 0x1DC0 and cp <= 0x1DFF) or // Combining Diacritical Marks Supplement
+        cp == 0x200C or // Zero-width non-joiner
         (cp >= 0x20D0 and cp <= 0x20FF) or // Combining Marks for Symbols
         (cp >= 0xFE00 and cp <= 0xFE0F) or // Variation Selectors
         (cp >= 0xFE20 and cp <= 0xFE2F) or // Combining Half Marks
-        (cp >= 0x1F3FB and cp <= 0x1F3FF); // Emoji skin tone modifiers
+        (cp >= 0x1F3FB and cp <= 0x1F3FF) or // Emoji skin tone modifiers
+        (cp >= 0xE0020 and cp <= 0xE007F); // Tag sequences (subdivision flags)
 }
 
 const ZWJ: u21 = 0x200D;
 
-/// Step backward by one extended grapheme cluster (combining marks + emoji ZWJ aware).
-/// Always returns a valid UTF-8 scalar boundary <= idx.
-fn prevGraphemeBoundary(s: []const u8, idx: usize) usize {
-    if (idx == 0) return 0;
-    var p = prevScalarBoundary(s, idx);
+fn isCoalesceableInsert(bytes: []const u8) bool {
+    if (bytes.len == 0 or bytes.len > 4) return false;
+    const seq_len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return false;
+    if (seq_len != bytes.len) return false;
+    const cp = std.unicode.utf8Decode(bytes) catch return false;
+    return cp != '\n' and cp != '\r';
+}
+
+fn lineStartOf(s: []const u8, pos: usize) usize {
+    var p = @min(pos, s.len);
+    if (p > 0 and p < s.len and s[p] == '\n' and s[p - 1] == '\r') {
+        p -= 1;
+    }
+    while (p > 0 and s[p - 1] != '\n') {
+        p -= 1;
+    }
+    return p;
+}
+
+fn lineContentEnd(s: []const u8, pos: usize) usize {
+    var p = @min(pos, s.len);
+    if (p > 0 and p < s.len and s[p] == '\n' and s[p - 1] == '\r') {
+        p -= 1;
+    }
+    while (p < s.len and s[p] != '\n') {
+        if (s[p] == '\r' and p + 1 < s.len and s[p + 1] == '\n') break;
+        p += 1;
+    }
+    return p;
+}
+
+/// Snap `idx` to a valid extended grapheme cluster boundary (never inside UTF-8, `\r\n`,
+/// combining-mark sequences, emoji ZWJ chains, or regional-indicator flag pairs).
+pub fn snapToGraphemeBoundary(s: []const u8, idx: usize) usize {
+    const raw = snapToBoundary(s, idx);
+    if (raw == 0 or raw >= s.len) return raw;
+    if (s[raw] == '\n' and s[raw - 1] == '\r') return raw - 1;
+
+    var p = raw;
     while (p > 0) {
         const cur_cp = decodeScalarAt(s, p);
         const before = prevScalarBoundary(s, p);
         const before_cp = decodeScalarAt(s, before);
+        if (before_cp == '\r' or before_cp == '\n') break;
 
-        if (isCombiningOrExtend(cur_cp)) {
+        if (isCombiningOrExtend(cur_cp) or cur_cp == ZWJ) {
             p = before;
             continue;
         }
         if (before_cp == ZWJ) {
             p = before;
-            if (p > 0) p = prevScalarBoundary(s, p);
+            if (p > 0) {
+                const prev_of_zwj = prevScalarBoundary(s, p);
+                const prev_of_zwj_cp = decodeScalarAt(s, prev_of_zwj);
+                if (prev_of_zwj_cp != '\r' and prev_of_zwj_cp != '\n') {
+                    p = prev_of_zwj;
+                }
+            }
             continue;
         }
         break;
     }
+
+    if (p > 0 and isRegionalIndicator(decodeScalarAt(s, p))) {
+        var prev_ris: usize = 0;
+        var q = p;
+        while (q > 0) {
+            const b = prevScalarBoundary(s, q);
+            if (!isRegionalIndicator(decodeScalarAt(s, b))) break;
+            prev_ris += 1;
+            q = b;
+        }
+        if (prev_ris % 2 == 1) {
+            p = prevScalarBoundary(s, p);
+        }
+    }
     return p;
 }
 
-/// Step forward by one extended grapheme cluster (combining marks + emoji ZWJ aware).
+/// Step backward by one extended grapheme cluster (CRLF, combining marks, RI flags, and ZWJ aware).
+/// Always returns a valid UTF-8 scalar boundary <= idx.
+fn prevGraphemeBoundary(s: []const u8, idx: usize) usize {
+    if (idx == 0) return 0;
+    const end = @min(idx, s.len);
+    if (end >= 2 and s[end - 1] == '\n' and s[end - 2] == '\r') return end - 2;
+    if (s[end - 1] == '\n' or s[end - 1] == '\r') return end - 1;
+
+    var p = prevScalarBoundary(s, end);
+    while (p > 0) {
+        const cur_cp = decodeScalarAt(s, p);
+        const before = prevScalarBoundary(s, p);
+        const before_cp = decodeScalarAt(s, before);
+        if (before_cp == '\r' or before_cp == '\n') break;
+
+        if (isCombiningOrExtend(cur_cp) or cur_cp == ZWJ) {
+            p = before;
+            continue;
+        }
+        if (before_cp == ZWJ) {
+            p = before;
+            if (p > 0) {
+                const prev_of_zwj = prevScalarBoundary(s, p);
+                const prev_of_zwj_cp = decodeScalarAt(s, prev_of_zwj);
+                if (prev_of_zwj_cp != '\r' and prev_of_zwj_cp != '\n') {
+                    p = prev_of_zwj;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+
+    if (p > 0 and isRegionalIndicator(decodeScalarAt(s, p))) {
+        var prev_ris: usize = 0;
+        var q = p;
+        while (q > 0) {
+            const b = prevScalarBoundary(s, q);
+            if (!isRegionalIndicator(decodeScalarAt(s, b))) break;
+            prev_ris += 1;
+            q = b;
+        }
+        if (prev_ris % 2 == 1) {
+            p = prevScalarBoundary(s, p);
+        }
+    }
+    return p;
+}
+
+/// Step forward by one extended grapheme cluster (CRLF, combining marks, RI flags, and ZWJ aware).
 /// Always returns a valid UTF-8 scalar boundary >= idx.
 fn nextGraphemeBoundary(s: []const u8, idx: usize) usize {
     if (idx >= s.len) return s.len;
+    if (s[idx] == '\r' and idx + 1 < s.len and s[idx + 1] == '\n') return idx + 2;
+    if (s[idx] == '\r' or s[idx] == '\n') return idx + 1;
+
     var p = nextScalarBoundary(s, idx);
+    const first_cp = decodeScalarAt(s, idx);
+    if (isRegionalIndicator(first_cp) and p < s.len and isRegionalIndicator(decodeScalarAt(s, p))) {
+        var prev_ris: usize = 0;
+        var q = idx;
+        while (q > 0) {
+            const b = prevScalarBoundary(s, q);
+            if (!isRegionalIndicator(decodeScalarAt(s, b))) break;
+            prev_ris += 1;
+            q = b;
+        }
+        if (prev_ris % 2 == 0) {
+            p = nextScalarBoundary(s, p);
+        }
+    }
+
     while (p < s.len) {
         const cp = decodeScalarAt(s, p);
         if (isCombiningOrExtend(cp)) {
@@ -664,7 +885,12 @@ fn nextGraphemeBoundary(s: []const u8, idx: usize) usize {
         }
         if (cp == ZWJ) {
             p = nextScalarBoundary(s, p);
-            if (p < s.len) p = nextScalarBoundary(s, p);
+            if (p < s.len) {
+                const after_zwj = decodeScalarAt(s, p);
+                if (after_zwj != '\r' and after_zwj != '\n') {
+                    p = nextScalarBoundary(s, p);
+                }
+            }
             continue;
         }
         break;
@@ -680,21 +906,20 @@ fn isWordChar(cp: u21) bool {
     return cp >= 0x80 and !isCombiningOrExtend(cp) and cp != ZWJ;
 }
 
-fn countScalars(slice: []const u8) usize {
+fn countGraphemes(s: []const u8, start: usize, end: usize) usize {
+    var p = @min(start, end);
     var count: usize = 0;
-    var i: usize = 0;
-    while (i < slice.len) {
-        i = nextScalarBoundary(slice, i);
-        count += 1;
+    while (p < end) : (count += 1) {
+        p = @min(end, nextGraphemeBoundary(s, p));
     }
     return count;
 }
 
-fn advanceScalars(s: []const u8, start: usize, end: usize, n: usize) usize {
-    var p = start;
+fn advanceGraphemes(s: []const u8, start: usize, end: usize, n: usize) usize {
+    var p = @min(start, end);
     var rem = n;
     while (p < end and rem > 0) : (rem -= 1) {
-        p = nextScalarBoundary(s, p);
+        p = nextGraphemeBoundary(s, p);
     }
     return @min(p, end);
 }
@@ -803,4 +1028,192 @@ test "TextEditor randomized Unicode fuzz invariants (valid UTF-8 & valid cursor 
         try std.testing.expect(isUtf8Boundary(ed.text(), ed.head));
         try std.testing.expect(isUtf8Boundary(ed.text(), ed.anchor));
     }
+}
+
+test "TextEditor delta-undo uses O(edit) memory on 4 MiB buffer and restores diagnostics across undo/redo" {
+    const alloc = std.testing.allocator;
+
+    // 1. 4 MiB buffer + 128 single-character keystrokes MUST retain only a few KB (NOT 512 MiB!).
+    {
+        var ed = TextEditor.init(alloc);
+        defer ed.deinit();
+
+        const big = try alloc.alloc(u8, 4 * 1024 * 1024);
+        defer alloc.free(big);
+        @memset(big, 'a');
+        try ed.setText(big);
+
+        for (0..128) |_| {
+            try ed.insertText("x");
+        }
+        try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024 + 128), ed.len());
+        try std.testing.expect(ed.undoHistoryBytes() < 8 * 1024);
+
+        // Undo & redo restore exact length and content
+        try std.testing.expect(try ed.undo());
+        try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), ed.len());
+        try std.testing.expect(try ed.redo());
+        try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024 + 128), ed.len());
+    }
+
+    // 2. Diagnostics remain glued across insert -> undo -> redo AND delete -> undo -> redo.
+    {
+        var ed = TextEditor.init(alloc);
+        defer ed.deinit();
+
+        try ed.setText("abc def");
+        try ed.addDiagnostic(.{ .start_byte = 4, .end_byte = 7, .message = "ident" });
+
+        ed.setCursor(0, false);
+        try ed.insertText("XYZ");
+        try std.testing.expectEqualStrings("XYZabc def", ed.text());
+        try std.testing.expectEqual(@as(usize, 7), ed.diagnosticsSlice()[0].start_byte);
+        try std.testing.expectEqual(@as(usize, 10), ed.diagnosticsSlice()[0].end_byte);
+
+        try std.testing.expect(try ed.undo());
+        try std.testing.expectEqualStrings("abc def", ed.text());
+        try std.testing.expectEqual(@as(usize, 4), ed.diagnosticsSlice()[0].start_byte);
+        try std.testing.expectEqual(@as(usize, 7), ed.diagnosticsSlice()[0].end_byte);
+
+        try std.testing.expect(try ed.redo());
+        try std.testing.expectEqualStrings("XYZabc def", ed.text());
+        try std.testing.expectEqual(@as(usize, 7), ed.diagnosticsSlice()[0].start_byte);
+        try std.testing.expectEqual(@as(usize, 10), ed.diagnosticsSlice()[0].end_byte);
+
+        // Delete "XYZ" before diagnostic, then undo -> restored back to [7, 10]
+        ed.setCursor(0, false);
+        ed.setCursor(3, true);
+        _ = try ed.deleteSelection();
+        try std.testing.expectEqual(@as(usize, 4), ed.diagnosticsSlice()[0].start_byte);
+        try std.testing.expectEqual(@as(usize, 7), ed.diagnosticsSlice()[0].end_byte);
+        try std.testing.expect(try ed.undo());
+        try std.testing.expectEqual(@as(usize, 7), ed.diagnosticsSlice()[0].start_byte);
+        try std.testing.expectEqual(@as(usize, 10), ed.diagnosticsSlice()[0].end_byte);
+    }
+
+    // 3. Delta-undo OOM safety under FailingAllocator (0 leaks, 0 double-frees, unchanged on OOM).
+    var fail_idx: usize = 0;
+    while (fail_idx < 12) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(alloc, .{ .fail_index = std.math.maxInt(usize) });
+        var ed = TextEditor.init(fa.allocator());
+        defer ed.deinit();
+
+        try ed.setText("hello world");
+        ed.selectAll();
+        try ed.insertText("x");
+
+        fa.fail_index = fa.alloc_index + fail_idx;
+        _ = ed.undo() catch {};
+        _ = ed.insertText("yz") catch {};
+        fa.fail_index = std.math.maxInt(usize);
+        _ = ed.redo() catch {};
+    }
+}
+
+test "TextEditor treats CRLF as one atomic newline unit across all motions and edits" {
+    const alloc = std.testing.allocator;
+    var ed = TextEditor.init(alloc);
+    defer ed.deinit();
+
+    // moveEnd stops before \r\n (never between \r and \n)
+    try ed.setText("abc\r\ndef");
+    ed.setCursor(0, false);
+    ed.moveEnd(false);
+    try std.testing.expectEqual(@as(usize, 3), ed.head);
+    try ed.insertText("X");
+    try std.testing.expectEqualStrings("abcX\r\ndef", ed.text());
+
+    // moveRight steps over \r\n in one step; moveLeft steps back over \r\n in one step
+    try ed.setText("abc\r\ndef");
+    ed.setCursor(3, false);
+    ed.moveRight(false);
+    try std.testing.expectEqual(@as(usize, 5), ed.head);
+    ed.moveLeft(false);
+    try std.testing.expectEqual(@as(usize, 3), ed.head);
+
+    // setCursor between \r and \n snaps to \r
+    ed.setCursor(4, false);
+    try std.testing.expectEqual(@as(usize, 3), ed.head);
+
+    // backspace at start of "def" removes both \r and \n atomically
+    ed.setCursor(5, false);
+    try ed.backspace();
+    try std.testing.expectEqualStrings("abcdef", ed.text());
+
+    // deleteForward at \r removes both \r and \n atomically
+    try ed.setText("abc\r\ndef");
+    ed.setCursor(3, false);
+    try ed.deleteForward();
+    try std.testing.expectEqualStrings("abcdef", ed.text());
+
+    // moveHome on line 2 lands at 'd' (5), and moveUp/moveDown never land between \r and \n
+    try ed.setText("ab\r\ncdef\r\ngh");
+    ed.setCursor(7, false); // on 'e'
+    ed.moveHome(false);
+    try std.testing.expectEqual(@as(usize, 4), ed.head);
+    ed.setCursor(8, false); // end of "cdef"
+    ed.moveUp(false);
+    try std.testing.expectEqual(@as(usize, 2), ed.head); // end of "ab", BEFORE \r\n
+    ed.moveDown(false);
+    try std.testing.expectEqual(@as(usize, 8), ed.head); // sticky goal_col preserved back to col 4!
+    ed.moveDown(false);
+    try std.testing.expectEqual(@as(usize, 12), ed.head); // end of "gh"
+}
+
+test "TextEditor moveUp/moveDown snap to grapheme clusters, keep sticky goal_col, and cluster RI flags & marks" {
+    const alloc = std.testing.allocator;
+    var ed = TextEditor.init(alloc);
+    defer ed.deinit();
+
+    // Combining mark on line 2: "abc\ne\u{0301}x" -> col 1 down must land AFTER e\u{0301} (at 'x', byte 7), NOT byte 5!
+    try ed.setText("abc\ne\u{0301}x");
+    ed.setCursor(1, false);
+    ed.moveDown(false);
+    try std.testing.expectEqual(@as(usize, 7), ed.head);
+    try ed.backspace();
+    // Entire e\u{0301} cluster removed cleanly with no orphan U+0301!
+    try std.testing.expectEqualStrings("abc\nx", ed.text());
+
+    // setCursor inside a combining mark cluster snaps to cluster start
+    try ed.setText("e\u{0301}x");
+    ed.setCursor(1, false);
+    try std.testing.expectEqual(@as(usize, 0), ed.head);
+
+    // Sticky goal_col across short/empty lines
+    try ed.setText("abcdefgh\nab\n\nabcdefgh");
+    ed.setCursor(6, false);
+    ed.moveDown(false);
+    try std.testing.expectEqual(@as(usize, 1), ed.cursorLineCol().line);
+    try std.testing.expectEqual(@as(usize, 2), ed.cursorLineCol().col);
+    ed.moveDown(false);
+    try std.testing.expectEqual(@as(usize, 2), ed.cursorLineCol().line);
+    try std.testing.expectEqual(@as(usize, 0), ed.cursorLineCol().col);
+    ed.moveDown(false);
+    try std.testing.expectEqual(@as(usize, 3), ed.cursorLineCol().line);
+    try std.testing.expectEqual(@as(usize, 6), ed.cursorLineCol().col);
+    ed.moveUp(false);
+    ed.moveUp(false);
+    ed.moveUp(false);
+    try std.testing.expectEqual(@as(usize, 0), ed.cursorLineCol().line);
+    try std.testing.expectEqual(@as(usize, 6), ed.cursorLineCol().col);
+
+    // Horizontal motion clears sticky goal_col
+    ed.moveLeft(false);
+    try std.testing.expectEqual(@as(usize, 5), ed.cursorLineCol().col);
+    ed.moveDown(false);
+    ed.moveDown(false);
+    ed.moveDown(false);
+    try std.testing.expectEqual(@as(usize, 5), ed.cursorLineCol().col);
+
+    // Regional indicator flag pairs (GB12/GB13): backspace removes full flag atomically
+    try ed.setText("🇺🇸🇬🇧");
+    try ed.backspace();
+    try std.testing.expectEqualStrings("🇺🇸", ed.text());
+    try ed.backspace();
+    try std.testing.expectEqualStrings("", ed.text());
+
+    // Arabic harakat / Hebrew / Devanagari / Thai combining marks delete atomically with base
+    try ed.setText("ب\u{064E}");
+    try ed.backspace();
+    try std.testing.expectEqualStrings("", ed.text());
 }

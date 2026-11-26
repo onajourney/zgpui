@@ -539,3 +539,747 @@ test "overlay blocks underlying clicks, hover transitions fire, and contextual k
     try std.testing.expect(try app.typeText("hello"));
     try std.testing.expectEqual(@as(usize, 5), m_app.typed_len);
 }
+
+// ============================================================================
+// v0.1.1 Hardening Pass Regression Tests (All 4 Core HIGHs + MEDs + LOWs)
+// ============================================================================
+
+test "HIGH #1: 20 nested AnchoredOverlays lay out, hit-test, and paint with 0 UAF" {
+    var app = try TestWindow.init(std.testing.allocator, 800, 600);
+    defer app.deinit();
+
+    const NestedApp = struct {
+        outer_clicks: u32 = 0,
+        inner_clicks: u32 = 0,
+        depth: usize = 20,
+
+        fn onOuterClick(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.outer_clicks += 1;
+        }
+
+        fn onInnerClick(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.inner_clicks += 1;
+        }
+
+        fn buildLayer(self: *@This(), win: *Window, level: usize) anyerror!element_mod.AnchoredOverlay {
+            var card = (try win.div())
+                .id(1000 + level)
+                .w(240)
+                .h(120)
+                .bg(Rgba.fromHex(0x1B2028));
+            if (level == 0) {
+                card = card.onClick(self, onOuterClick);
+            } else if (level + 1 == self.depth) {
+                card = card.onClick(self, onInnerClick);
+            }
+            if (level + 1 < self.depth) {
+                const child_ov = try self.buildLayer(win, level + 1);
+                card = card.child(child_ov);
+            }
+            return (try win.overlay()).zIndex(@intCast(100 + level)).centered().child(card);
+        }
+
+        fn build(self: *@This(), win: *Window) !element_mod.Div {
+            return (try win.div())
+                .wFull()
+                .hFull()
+                .child(try self.buildLayer(win, 0));
+        }
+    };
+
+    var st = NestedApp{};
+    try app.renderFrame(&st, NestedApp.build);
+
+    // Every nested overlay beyond initial capacity (8) must be queued, laid out, and painted.
+    try std.testing.expectEqual(@as(usize, 20), app.window.deferred_overlays.items.len);
+    for (app.window.deferred_overlays.items) |ov_el| {
+        const rb = ov_el.kind.overlay.resolved_content_bounds;
+        try std.testing.expectApproxEqAbs(@as(f32, 240.0), rb.size.width, 0.01);
+        try std.testing.expectApproxEqAbs(@as(f32, 120.0), rb.size.height, 0.01);
+    }
+
+    // Center click must hit ONLY the innermost nested overlay (depth 19), NOT the outer overlay!
+    try app.clickAt(400, 300);
+    try std.testing.expectEqual(@as(u32, 1), st.inner_clicks);
+    try std.testing.expectEqual(@as(u32, 0), st.outer_clicks);
+}
+
+test "HIGH #2: frame-arena hitbox click & hover-leave ctx survive endFrame across multi-chunk growth" {
+    var app = try TestWindow.init(std.testing.allocator, 800, 600);
+    defer app.deinit();
+
+    const ArenaCtx = struct {
+        magic: u32,
+        out_clicks: *u32,
+        out_leaves: *u32,
+        out_enters: *u32,
+        out_seen_magic: *u32,
+    };
+
+    const ArenaApp = struct {
+        show_box: bool = true,
+        clicks: u32 = 0,
+        enters: u32 = 0,
+        leaves: u32 = 0,
+        seen_magic: u32 = 0,
+
+        fn onClick(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+            const c: *ArenaCtx = @ptrCast(@alignCast(raw.?));
+            c.out_seen_magic.* = c.magic;
+            c.out_clicks.* += 1;
+        }
+
+        fn onHover(raw: ?*anyopaque, ev: window_mod.HoverEvent, _: *Window) void {
+            const c: *ArenaCtx = @ptrCast(@alignCast(raw.?));
+            c.out_seen_magic.* = c.magic;
+            if (ev.hovered) c.out_enters.* += 1 else c.out_leaves.* += 1;
+        }
+
+        fn build(self: *@This(), win: *Window) !element_mod.Div {
+            // Allocate > 128 KiB to force multi-chunk arena allocation beyond prewarm slab!
+            _ = try win.frameAllocator().alloc(u8, 200 * 1024);
+
+            var root = (try win.div()).wFull().hFull();
+            if (self.show_box) {
+                const ctx = try win.frameAllocator().create(ArenaCtx);
+                ctx.* = .{
+                    .magic = 0xCAFE_BABE,
+                    .out_clicks = &self.clicks,
+                    .out_leaves = &self.leaves,
+                    .out_enters = &self.enters,
+                    .out_seen_magic = &self.seen_magic,
+                };
+                // Allocate another chunk after ctx so single-chunk retention would have freed ctx's chunk!
+                _ = try win.frameAllocator().alloc(u8, 200 * 1024);
+                root = root.child((try win.div())
+                    .id(77)
+                    .w(200)
+                    .h(100)
+                    .bg(Rgba.fromHex(0x61AFEF))
+                    .onClick(ctx, onClick)
+                    .onHover(ctx, onHover));
+            }
+            return root;
+        }
+    };
+
+    var st = ArenaApp{};
+    try app.renderFrame(&st, ArenaApp.build);
+
+    // Clicking after endFrame() must dereference the arena-allocated ctx cleanly (0 UAF!).
+    try app.clickAt(50, 50);
+    try std.testing.expectEqual(@as(u32, 1), st.clicks);
+    try std.testing.expectEqual(@as(u32, 1), st.enters);
+    try std.testing.expectEqual(@as(u32, 0xCAFE_BABE), st.seen_magic);
+
+    // Re-render without the hovered box while overflowing the second arena: hover-leave
+    // must still read Frame 1's arena-allocated ctx cleanly from the previous double-buffered arena!
+    st.show_box = false;
+    st.seen_magic = 0;
+    try app.renderFrame(&st, ArenaApp.build);
+    try std.testing.expectEqual(@as(u32, 1), st.leaves);
+    try std.testing.expectEqual(@as(u32, 0xCAFE_BABE), st.seen_magic);
+}
+
+test "HIGH #3: stable click & hover identity prevent HitboxId misfire and misrouted hover-leave across re-renders" {
+    var app = try TestWindow.init(std.testing.allocator, 800, 600);
+    defer app.deinit();
+
+    const ReorderApp = struct {
+        insert_prefix: bool = false,
+        a_clicks: u32 = 0,
+        b_clicks: u32 = 0,
+        a_enters: u32 = 0,
+        a_leaves: u32 = 0,
+        x_enters: u32 = 0,
+        x_leaves: u32 = 0,
+
+        fn onClickCounter(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+            const p: *u32 = @ptrCast(@alignCast(raw.?));
+            p.* += 1;
+        }
+
+        fn onHoverA(raw: ?*anyopaque, ev: window_mod.HoverEvent, _: *Window) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (ev.hovered) self.a_enters += 1 else self.a_leaves += 1;
+        }
+
+        fn onHoverX(raw: ?*anyopaque, ev: window_mod.HoverEvent, _: *Window) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (ev.hovered) self.x_enters += 1 else self.x_leaves += 1;
+        }
+
+        fn build(self: *@This(), win: *Window) !element_mod.Div {
+            var root = (try win.div()).flexRow().wFull().hFull();
+            if (self.insert_prefix) {
+                // Inserted at x=0..100, shifting every subsequent HitboxId by +1!
+                root = root.child((try win.div())
+                    .id(1)
+                    .w(100)
+                    .h(100)
+                    .onClick(&self.a_clicks, onClickCounter)
+                    .onHover(self, onHoverX));
+            }
+            // A sits at x=0..100 (or 100..200 when prefix inserted), B sits next to it.
+            root = root.child((try win.div())
+                .id(10)
+                .w(100)
+                .h(100)
+                .onClick(&self.a_clicks, onClickCounter)
+                .onHover(self, onHoverA));
+            root = root.child((try win.div())
+                .id(20)
+                .w(100)
+                .h(100)
+                .onClick(&self.b_clicks, onClickCounter));
+            return root;
+        }
+    };
+
+    var st = ReorderApp{};
+    try app.renderFrame(&st, ReorderApp.build);
+
+    // 1. Press on B (x=150), re-render inserting prefix X so A takes B's old HitboxId, release on A (x=150):
+    //    MUST NOT fire a click on A!
+    _ = try app.window.dispatchInput(.{ .mouse_down = .{ .pos = .{ .x = 150, .y = 50 }, .button = .left } });
+    st.insert_prefix = true;
+    try app.renderFrame(&st, ReorderApp.build);
+    _ = try app.window.dispatchInput(.{ .mouse_up = .{ .pos = .{ .x = 150, .y = 50 }, .button = .left } });
+    try std.testing.expectEqual(@as(u32, 0), st.a_clicks);
+    try std.testing.expectEqual(@as(u32, 0), st.b_clicks);
+
+    // 2. Press on B (now at x=250), re-render removing prefix so B shifts back to x=150, release on B (x=150):
+    //    Stable element_id (20) MUST allow click on B to succeed!
+    _ = try app.window.dispatchInput(.{ .mouse_down = .{ .pos = .{ .x = 250, .y = 50 }, .button = .left } });
+    st.insert_prefix = false;
+    try app.renderFrame(&st, ReorderApp.build);
+    _ = try app.window.dispatchInput(.{ .mouse_up = .{ .pos = .{ .x = 150, .y = 50 }, .button = .left } });
+    try std.testing.expectEqual(@as(u32, 1), st.b_clicks);
+    try std.testing.expectEqual(@as(u32, 0), st.a_clicks);
+
+    // 3. Hover A (at x=50), insert prefix X before A (shifts A to x=150):
+    //    After X replaces A under (50, 50), A leaves once and X enters once (0 spurious leaves on X!).
+    st.a_enters = 0;
+    st.a_leaves = 0;
+    st.x_enters = 0;
+    st.x_leaves = 0;
+    try app.moveTo(50, 50);
+    try std.testing.expectEqual(@as(u32, 1), st.a_enters);
+    try std.testing.expectEqual(@as(u32, 0), st.a_leaves);
+    st.insert_prefix = true;
+    try app.renderFrame(&st, ReorderApp.build);
+    try std.testing.expectEqual(@as(u32, 1), st.a_leaves);
+    try std.testing.expectEqual(@as(u32, 1), st.x_enters);
+    try std.testing.expectEqual(@as(u32, 0), st.x_leaves);
+
+    // 4. Anonymous (element_id == 0) click & hover targets with distinct ctx must also never misfire on reorder!
+    const AnonReorderApp = struct {
+        add_prefix: bool = false,
+        a_clicks: u32 = 0,
+        b_clicks: u32 = 0,
+
+        fn onClick(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+            const p: *u32 = @ptrCast(@alignCast(raw.?));
+            p.* += 1;
+        }
+        fn build(self: *@This(), win: *Window) !element_mod.Div {
+            var root = (try win.div()).flexRow().wFull().hFull();
+            if (self.add_prefix) {
+                root = root.child((try win.div()).w(100).h(100).onClick(&self.a_clicks, onClick));
+            }
+            root = root.child((try win.div()).w(100).h(100).onClick(&self.a_clicks, onClick));
+            root = root.child((try win.div()).w(100).h(100).onClick(&self.b_clicks, onClick));
+            return root;
+        }
+    };
+    var anon_app = try TestWindow.init(std.testing.allocator, 800, 600);
+    defer anon_app.deinit();
+    var as = AnonReorderApp{};
+    try anon_app.renderFrame(&as, AnonReorderApp.build);
+    _ = try anon_app.window.dispatchInput(.{ .mouse_down = .{ .pos = .{ .x = 150, .y = 50 }, .button = .left } });
+    as.add_prefix = true;
+    try anon_app.renderFrame(&as, AnonReorderApp.build);
+    // Release on A (which now holds B's old HitboxId): must NOT fire A!
+    _ = try anon_app.window.dispatchInput(.{ .mouse_up = .{ .pos = .{ .x = 150, .y = 50 }, .button = .left } });
+    try std.testing.expectEqual(@as(u32, 0), as.a_clicks);
+    try std.testing.expectEqual(@as(u32, 0), as.b_clicks);
+    // Press on B (now x=250), remove prefix so B moves back to x=150, release on B -> fires B!
+    _ = try anon_app.window.dispatchInput(.{ .mouse_down = .{ .pos = .{ .x = 250, .y = 50 }, .button = .left } });
+    as.add_prefix = false;
+    try anon_app.renderFrame(&as, AnonReorderApp.build);
+    _ = try anon_app.window.dispatchInput(.{ .mouse_up = .{ .pos = .{ .x = 150, .y = 50 }, .button = .left } });
+    try std.testing.expectEqual(@as(u32, 1), as.b_clicks);
+    try std.testing.expectEqual(@as(u32, 0), as.a_clicks);
+
+    // Also test W5 exact scenario: A stays under cursor while an off-cursor prefix X shifts HitboxIds!
+    const HoverShiftApp = struct {
+        add_x: bool = false,
+        a_enters: u32 = 0,
+        a_leaves: u32 = 0,
+        x_enters: u32 = 0,
+        x_leaves: u32 = 0,
+
+        fn onA(raw: ?*anyopaque, ev: window_mod.HoverEvent, _: *Window) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (ev.hovered) self.a_enters += 1 else self.a_leaves += 1;
+        }
+        fn onX(raw: ?*anyopaque, ev: window_mod.HoverEvent, _: *Window) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (ev.hovered) self.x_enters += 1 else self.x_leaves += 1;
+        }
+        fn build(self: *@This(), win: *Window) !element_mod.Div {
+            var root = (try win.div()).wFull().hFull();
+            if (self.add_x) {
+                root = root.child((try win.div()).absolute().left(0).top(0).w(50).h(50).onHover(self, onX));
+            }
+            root = root.child((try win.div()).absolute().left(200).top(200).w(100).h(100).onHover(self, onA));
+            return root;
+        }
+    };
+    var app2 = try TestWindow.init(std.testing.allocator, 800, 600);
+    defer app2.deinit();
+    var hs = HoverShiftApp{};
+    try app2.renderFrame(&hs, HoverShiftApp.build);
+    try app2.moveTo(250, 250);
+    try std.testing.expectEqual(@as(u32, 1), hs.a_enters);
+    hs.add_x = true;
+    try app2.renderFrame(&hs, HoverShiftApp.build);
+    try app2.moveTo(260, 260);
+    try std.testing.expectEqual(@as(u32, 1), hs.a_enters);
+    try std.testing.expectEqual(@as(u32, 0), hs.a_leaves);
+    try std.testing.expectEqual(@as(u32, 0), hs.x_enters);
+    try std.testing.expectEqual(@as(u32, 0), hs.x_leaves);
+    try app2.moveTo(500, 500);
+    try std.testing.expectEqual(@as(u32, 1), hs.a_leaves);
+    try std.testing.expectEqual(@as(u32, 0), hs.x_leaves);
+}
+
+test "HIGH #4: stacked modal z-bands (100 vs 101), zIndex(maxInt(i32)), and hover-bleed occlusion" {
+    var app = try TestWindow.init(std.testing.allocator, 800, 600);
+    defer app.deinit();
+
+    const StackApp = struct {
+        lower_card_clicks: u32 = 0,
+        top_backdrop_clicks: u32 = 0,
+        max_z_clicks: u32 = 0,
+        use_max_z: bool = false,
+        under_btn_hb: types.HitboxId = .none,
+
+        fn onLower(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.lower_card_clicks += 1;
+        }
+        fn onTopBackdrop(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.top_backdrop_clicks += 1;
+        }
+        fn onMaxZ(raw: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.max_z_clicks += 1;
+        }
+
+        fn build(self: *@This(), win: *Window) !element_mod.Div {
+            const under_btn = (try win.div())
+                .id(5)
+                .w(200)
+                .h(100)
+                .bg(Rgba.fromHex(0x112233))
+                .hoverBg(Rgba.fromHex(0xFF0000));
+
+            const lower_card = (try win.div())
+                .id(10)
+                .w(400)
+                .h(200)
+                .bg(Rgba.fromHex(0x222222))
+                .onClick(self, onLower);
+
+            const top_card = (try win.div())
+                .id(20)
+                .w(200)
+                .h(60)
+                .bg(Rgba.fromHex(0x333333))
+                .onClick(self, onMaxZ);
+
+            var root = (try win.div())
+                .wFull()
+                .hFull()
+                .child(under_btn)
+                .child((try win.overlay()).zIndex(100).centered().child(lower_card));
+
+            if (self.use_max_z) {
+                root = root.child((try win.overlay())
+                    .zIndex(std.math.maxInt(i32))
+                    .topCenter(0)
+                    .onBackdropClick(self, onTopBackdrop)
+                    .child(top_card));
+            } else {
+                root = root.child((try win.overlay())
+                    .zIndex(101)
+                    .topCenter(0)
+                    .onBackdropClick(self, onTopBackdrop)
+                    .child(top_card));
+            }
+            return root;
+        }
+    };
+
+    var st = StackApp{};
+    try app.renderFrame(&st, StackApp.build);
+
+    // Cursor over underlying hoverBg button (50, 50) while modal backdrop covers it:
+    // hover MUST NOT bleed through the opaque modal backdrop!
+    try app.moveTo(50, 50);
+    try app.renderFrame(&st, StackApp.build);
+    for (app.window.scene.quads.items) |q| {
+        // Underlying button quad is at (0,0,200,100); its background must remain 0x112233, not hover red 0xFF0000!
+        if (q.bounds.size.width == 200 and q.bounds.size.height == 100) {
+            try std.testing.expect(q.background.r < 0.2);
+        }
+    }
+
+    // Click center (400, 300): hits overlay B's backdrop (z=101), NOT overlay A's card (z=100)!
+    try app.clickAt(400, 300);
+    try std.testing.expectEqual(@as(u32, 1), st.top_backdrop_clicks);
+    try std.testing.expectEqual(@as(u32, 0), st.lower_card_clicks);
+
+    // zIndex(std.math.maxInt(i32)) must NEVER panic on integer overflow!
+    st.use_max_z = true;
+    try app.renderFrame(&st, StackApp.build);
+    try app.clickAt(400, 30);
+    try std.testing.expectEqual(@as(u32, 1), st.max_z_clicks);
+    try app.clickAt(400, 300);
+    try std.testing.expectEqual(@as(u32, 2), st.top_backdrop_clicks);
+    try std.testing.expectEqual(@as(u32, 0), st.lower_card_clicks);
+}
+
+test "MED: scroll inner content_bounds clamp, nested chaining, boundary clean dirty, auto scroll ID namespace" {
+    var app = try TestWindow.init(std.testing.allocator, 600, 400);
+    defer app.deinit();
+
+    // 1. M1: padding+border inner content_bounds scroll clamping (h=100, p=12 -> view_h=76, child=300 -> max=224).
+    const PadScrollApp = struct {
+        const SID: u64 = 555;
+        fn build(_: *@This(), win: *Window) !element_mod.Div {
+            return (try win.div())
+                .wFull()
+                .hFull()
+                .child((try win.div())
+                .scrollId(SID)
+                .overflowScroll()
+                .flexCol()
+                .w(200)
+                .h(100)
+                .p(12)
+                .child((try win.div()).h(300).shrink0()));
+        }
+    };
+    var psa = PadScrollApp{};
+    try app.renderFrame(&psa, PadScrollApp.build);
+    try app.scrollAt(50, 50, 10000.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 224.0), app.window.scrollOffset(PadScrollApp.SID).y, 0.01);
+
+    // Boundary no-op scroll must NOT mark window dirty (0% idle CPU).
+    app.window.clearDirty();
+    try app.scrollAt(50, 50, 100.0);
+    try std.testing.expect(!app.window.isDirty());
+
+    // 2. M6: Nested scroll chaining when inner container cannot scroll further.
+    const ChainApp = struct {
+        const OUTER_ID: u64 = 701;
+        const INNER_ID: u64 = 702;
+        fn build(_: *@This(), win: *Window) !element_mod.Div {
+            const inner = (try win.div())
+                .scrollId(INNER_ID)
+                .overflowScroll()
+                .flexCol()
+                .w(200)
+                .h(100)
+                .shrink0()
+                .child((try win.div()).h(50).shrink0());
+            const outer = (try win.div())
+                .scrollId(OUTER_ID)
+                .overflowScroll()
+                .flexCol()
+                .w(250)
+                .h(200)
+                .child(inner)
+                .child((try win.div()).h(400).shrink0());
+            return (try win.div()).wFull().hFull().child(outer);
+        }
+    };
+    var ca = ChainApp{};
+    try app.renderFrame(&ca, ChainApp.build);
+    try app.scrollAt(50, 50, 40.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.window.scrollOffset(ChainApp.INNER_ID).y, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 40.0), app.window.scrollOffset(ChainApp.OUTER_ID).y, 0.01);
+
+    // 3. M2: Auto-generated scroll IDs use high-bit namespace and never collide with user element_id=1..N.
+    const NamespaceApp = struct {
+        fn build(_: *@This(), win: *Window) !element_mod.Div {
+            return (try win.div())
+                .flexRow()
+                .wFull()
+                .hFull()
+                .child((try win.div())
+                .overflowScroll()
+                .flexCol()
+                .w(150)
+                .h(100)
+                .child((try win.div()).h(300).shrink0()))
+                .child((try win.div())
+                .id(2)
+                .overflowScroll()
+                .flexCol()
+                .w(150)
+                .h(100)
+                .child((try win.div()).h(300).shrink0()));
+        }
+    };
+    var na = NamespaceApp{};
+    try app.renderFrame(&na, NamespaceApp.build);
+    try app.scrollAt(50, 50, 40.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.window.scrollOffset(2).y, 0.01);
+}
+
+test "MED: keymap decline bubbles to parent/global, modal/rendered Tab trap, cursor style, layout overflow & VirtualList partial row" {
+    var app = try TestWindow.init(std.testing.allocator, 800, 600);
+    defer app.deinit();
+
+    // 1. M4: Keymap decline bubbling (Editor declines Esc -> Workspace accepts Esc; both decline -> global).
+    const act_ed = focus_mod.ActionId.fromName("ed::clear");
+    const act_ws = focus_mod.ActionId.fromName("ws::close");
+    const act_gl = focus_mod.ActionId.fromName("global::cancel");
+
+    const ws_f = try app.window.focus.createHandleWithOptions(.{ .context = "Workspace", .tab_stop = false });
+    const ed_f = try app.window.focus.createHandleWithOptions(.{ .parent = ws_f, .context = "Editor", .tab_index = 1 });
+    const unrendered_f = try app.window.focus.createHandleWithOptions(.{ .parent = ws_f, .context = "Hidden", .tab_index = 2 });
+    const modal_f1 = try app.window.focus.createHandleWithOptions(.{ .parent = ws_f, .context = "Modal", .tab_index = 1 });
+    const modal_f2 = try app.window.focus.createHandleWithOptions(.{ .parent = ws_f, .context = "Modal", .tab_index = 2 });
+
+    const esc: Keystroke = .{ .key = .escape };
+    try app.window.keymap.bind(null, esc, act_gl);
+    try app.window.keymap.bind("Workspace", esc, act_ws);
+    try app.window.keymap.bind("Editor", esc, act_ed);
+
+    const KeyApp = struct {
+        ed_accepts: bool = false,
+        ws_accepts: bool = true,
+        ed_calls: u32 = 0,
+        ws_calls: u32 = 0,
+        gl_calls: u32 = 0,
+        show_modal: bool = false,
+        ed_focus: types.FocusId,
+        m1_focus: types.FocusId,
+        m2_focus: types.FocusId,
+
+        fn onAction(raw: ?*anyopaque, act: focus_mod.ActionId, _: *Window) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (act == focus_mod.ActionId.fromName("ed::clear")) {
+                self.ed_calls += 1;
+                return self.ed_accepts;
+            }
+            if (act == focus_mod.ActionId.fromName("ws::close")) {
+                self.ws_calls += 1;
+                return self.ws_accepts;
+            }
+            if (act == focus_mod.ActionId.fromName("global::cancel")) {
+                self.gl_calls += 1;
+                return true;
+            }
+            return false;
+        }
+
+        fn dummyClick(_: ?*anyopaque, _: window_mod.ClickEvent, _: *Window) void {}
+
+        fn build(self: *@This(), win: *Window) !element_mod.Div {
+            var root = (try win.div())
+                .wFull()
+                .hFull()
+                .child((try win.div())
+                .w(200)
+                .h(80)
+                .focusable(self.ed_focus)
+                .onClick(self, dummyClick));
+            if (self.show_modal) {
+                const card = (try win.div())
+                    .flexCol()
+                    .w(300)
+                    .h(160)
+                    .child((try win.div()).w(100).h(40).focusable(self.m1_focus))
+                    .child((try win.div()).w(100).h(40).focusable(self.m2_focus));
+                root = root.child((try win.overlay()).zIndex(100).centered().child(card));
+            }
+            return root;
+        }
+    };
+
+    var ka = KeyApp{ .ed_focus = ed_f, .m1_focus = modal_f1, .m2_focus = modal_f2 };
+    app.window.setActionHandler(&ka, KeyApp.onAction);
+    _ = app.window.focus.focus(ed_f);
+
+    try std.testing.expect(try app.pressKey(esc));
+    try std.testing.expectEqual(@as(u32, 1), ka.ed_calls);
+    try std.testing.expectEqual(@as(u32, 1), ka.ws_calls);
+    try std.testing.expectEqual(@as(u32, 0), ka.gl_calls);
+
+    ka.ws_accepts = false;
+    try std.testing.expect(try app.pressKey(esc));
+    try std.testing.expectEqual(@as(u32, 1), ka.gl_calls);
+
+    // 2. M5: Rendered-only & modal-trapped Tab navigation + currentCursorStyle().
+    try app.renderFrame(&ka, KeyApp.build);
+    try app.moveTo(50, 40);
+    try std.testing.expectEqual(types.CursorStyle.pointer, app.window.currentCursorStyle());
+    try app.moveTo(500, 500);
+    try std.testing.expectEqual(types.CursorStyle.arrow, app.window.currentCursorStyle());
+
+    // Only ed_f is rendered (unrendered_f is NOT rendered -> Tab must NEVER jump to unrendered_f!).
+    app.window.focus.blur();
+    _ = try app.pressKey(.{ .key = .tab });
+    try std.testing.expectEqual(ed_f, app.window.focus.focusedId());
+    _ = try app.pressKey(.{ .key = .tab });
+    try std.testing.expectEqual(ed_f, app.window.focus.focusedId());
+    try std.testing.expect(app.window.focus.focusedId() != unrendered_f);
+
+    // Open modal -> Tab must trap strictly between modal_f1 and modal_f2!
+    ka.show_modal = true;
+    try app.renderFrame(&ka, KeyApp.build);
+    _ = try app.pressKey(.{ .key = .tab });
+    try std.testing.expectEqual(modal_f1, app.window.focus.focusedId());
+    _ = try app.pressKey(.{ .key = .tab });
+    try std.testing.expectEqual(modal_f2, app.window.focus.focusedId());
+    _ = try app.pressKey(.{ .key = .tab });
+    try std.testing.expectEqual(modal_f1, app.window.focus.focusedId());
+
+    // 3. L5: FocusTree recycles destroyed slots without unbounded growth or stale handle aliasing.
+    const tmp_base_len = app.window.focus.nodes.items.len;
+    var stale: types.FocusId = .none;
+    for (0..100) |_| {
+        const h = try app.window.focus.createHandle();
+        stale = h;
+        app.window.focus.destroyHandle(h);
+    }
+    try std.testing.expect(app.window.focus.nodes.items.len <= tmp_base_len + 1);
+    try std.testing.expect(!app.window.focus.focus(stale));
+
+    // 4. M3 + L1 + L2: Layout automatic min-size for overflow:scroll, flex-grow < 1, negative margin sums.
+    const layout_mod = @import("layout.zig");
+    var lt = layout_mod.LayoutTree.init(std.testing.allocator);
+    defer lt.deinit();
+
+    // M3: Column overflow:scroll h=100 holding 10 leaves of intrinsic height 16 (default flex_shrink=1).
+    const sc_col = try lt.addContainer(.{
+        .flex_direction = .column,
+        .overflow = .scroll,
+        .width = .{ .px = 200 },
+        .height = .{ .px = 100 },
+    });
+    var first_leaf: layout_mod.NodeId = .none;
+    for (0..10) |idx| {
+        const lf = try lt.addLeaf(.{}, .{ .width = 100, .height = 16 });
+        if (idx == 0) first_leaf = lf;
+        try lt.appendChild(sc_col, lf);
+    }
+    lt.compute(sc_col, .{ .width = 200, .height = 100 });
+    try std.testing.expectApproxEqAbs(@as(f32, 16.0), lt.bounds(first_leaf).size.height, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 160.0), lt.layout(sc_col).content_size.height, 0.01);
+
+    // L1: flex_grow = 0.5 in 100px row gets 50px (CSS §9.7 Step 4c).
+    lt.clearRetainingCapacity();
+    const g_row = try lt.addContainer(.{ .flex_direction = .row, .width = .{ .px = 100 }, .height = .{ .px = 20 } });
+    const g_child = try lt.addLeaf(.{ .flex_grow = 0.5 }, Size.zero);
+    try lt.appendChild(g_row, g_child);
+    lt.compute(g_row, .{ .width = 100, .height = 20 });
+    try std.testing.expectApproxEqAbs(@as(f32, 50.0), lt.bounds(g_child).size.width, 0.01);
+
+    // L2: Negative margins accumulate signed before clamping.
+    lt.clearRetainingCapacity();
+    const m_row = try lt.addContainer(.{
+        .flex_direction = .row,
+        .justify_content = .center,
+        .width = .{ .px = 200 },
+        .height = .{ .px = 40 },
+    });
+    const ma = try lt.addLeaf(.{ .width = .{ .px = 10 }, .margin = .{ .left = -50 } }, Size.zero);
+    const mb = try lt.addLeaf(.{ .width = .{ .px = 100 } }, Size.zero);
+    try lt.appendChild(m_row, ma);
+    try lt.appendChild(m_row, mb);
+    lt.compute(m_row, .{ .width = 200, .height = 40 });
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), lt.bounds(ma).origin.x, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0), lt.bounds(mb).origin.x, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 60.0), lt.layout(m_row).content_size.width, 0.01);
+
+    // 5. L3: VirtualList with overscan(0) and unaligned scroll_y=12 over 48px viewport renders 3 rows [0,3).
+    const VlApp = struct {
+        fn renderRow(_: ?*anyopaque, _: usize, win: *Window) !*element_mod.Element {
+            return (try win.div()).wFull().h(24).intoElement();
+        }
+        fn build(_: *@This(), win: *Window) !element_mod.Div {
+            return (try win.div())
+                .w(200)
+                .h(48)
+                .child((try win.virtualList(909, 20, 24.0, null, renderRow)).overscan(0).scrollOffsetY(12.0).wFull().hFull());
+        }
+    };
+    var vla = VlApp{};
+    try app.renderFrame(&vla, VlApp.build);
+    try std.testing.expectEqual(@as(usize, 0), app.window.last_virtual_list_stats.first_visible);
+    try std.testing.expectEqual(@as(usize, 3), app.window.last_virtual_list_stats.end_visible);
+    try std.testing.expectEqual(@as(usize, 3), app.window.last_virtual_list_stats.rendered_items);
+
+    // 6. L8: Duplicate Div.child(x).child(x) never loops forever.
+    const DupApp = struct {
+        fn build(_: *@This(), win: *Window) !element_mod.Div {
+            const x = (try win.div()).w(20).h(20);
+            return (try win.div()).wFull().hFull().child(x).child(x);
+        }
+    };
+    var da = DupApp{};
+    try app.renderFrame(&da, DupApp.build);
+
+    // 7. M7 (scroll hover refresh) + L6 (destroyed focus handle bubbles click to live focusable ancestor).
+    const ScrollHoverApp = struct {
+        const SID: u64 = 4242;
+        fn renderRow(_: ?*anyopaque, row_index: usize, win: *Window) !*element_mod.Element {
+            return (try win.div()).id(100 + row_index).wFull().h(24).hoverBg(Rgba.fromHex(0x334455)).intoElement();
+        }
+        fn build(_: *@This(), win: *Window) !element_mod.Div {
+            return (try win.div())
+                .w(200)
+                .h(120)
+                .child((try win.virtualList(SID, 50, 24.0, null, renderRow)).wFull().hFull());
+        }
+    };
+    var sha = ScrollHoverApp{};
+    try app.renderFrame(&sha, ScrollHoverApp.build);
+    try app.moveTo(50, 12);
+    try std.testing.expect(app.window.isElementHovered(100));
+    // Scroll down 2 rows (48px) and re-render without moving mouse -> row 102 is now hovered, NOT row 100!
+    try app.scrollAt(50, 12, 48.0);
+    try app.renderFrame(&sha, ScrollHoverApp.build);
+    try std.testing.expect(!app.window.isElementHovered(100));
+    try std.testing.expect(app.window.isElementHovered(102));
+
+    // L6: Destroyed child focus handle must not stop click from focusing a live focusable ancestor.
+    const parent_f = try app.window.focus.createHandle();
+    const dead_child_f = try app.window.focus.createHandle();
+    const DeadFocusApp = struct {
+        pf: types.FocusId,
+        cf: types.FocusId,
+        fn build(self: *@This(), win: *Window) !element_mod.Div {
+            return (try win.div())
+                .w(200)
+                .h(100)
+                .focusable(self.pf)
+                .child((try win.div()).w(200).h(100).focusable(self.cf));
+        }
+    };
+    var dfa = DeadFocusApp{ .pf = parent_f, .cf = dead_child_f };
+    try app.renderFrame(&dfa, DeadFocusApp.build);
+    app.window.focus.blur();
+    app.window.focus.destroyHandle(dead_child_f);
+    try app.clickAt(50, 50);
+    try std.testing.expectEqual(parent_f, app.window.focus.focusedId());
+}

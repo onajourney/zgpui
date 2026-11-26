@@ -105,6 +105,7 @@ pub const proto = struct {
     pub const wl_keyboard_ev_leave: u16 = 2;
     pub const wl_keyboard_ev_key: u16 = 3;
     pub const wl_keyboard_ev_modifiers: u16 = 4;
+    pub const wl_keyboard_ev_repeat_info: u16 = 5;
 };
 
 pub const WireError = error{
@@ -303,6 +304,11 @@ pub const MappedKey = struct {
 
 /// Map Linux evdev scancode (`KEY_*`) + active modifiers into `types.Keystroke` and optional ASCII char.
 pub fn mapEvdevKeycode(evdev_code: u32, modifiers: KeyModifiers) MappedKey {
+    return mapEvdevKeycodeWithCaps(evdev_code, modifiers, false);
+}
+
+/// Map Linux evdev scancode (`KEY_*`) + active modifiers + CapsLock state.
+pub fn mapEvdevKeycodeWithCaps(evdev_code: u32, modifiers: KeyModifiers, caps_lock: bool) MappedKey {
     const shift = modifiers.shift;
     const ctrl_or_alt = modifiers.ctrl or modifiers.alt or modifiers.meta;
 
@@ -358,7 +364,9 @@ pub fn mapEvdevKeycode(evdev_code: u32, modifiers: KeyModifiers) MappedKey {
     };
 
     if (char_pair) |pair| {
-        const ch = if (shift) pair.shifted else pair.normal;
+        const is_letter = (pair.normal >= 'a' and pair.normal <= 'z');
+        const use_shifted = if (is_letter) (shift != caps_lock) else shift;
+        const ch = if (use_shifted) pair.shifted else pair.normal;
         return .{
             .keystroke = .{
                 .key = .char,
@@ -446,12 +454,15 @@ pub const WaylandError = error{
     MemfdFailed,
     TruncateFailed,
     MmapFailed,
+    BufferBusy,
     MissingRequiredGlobals,
     ProtocolError,
     OutOfMemory,
 } || WireError;
 
 pub const EventHandler = *const fn (ctx: *anyopaque, event: InputEvent) anyerror!void;
+/// Dirty-aware event handler returning `true` when the event requires a redraw, `false` to skip repainting.
+pub const DirtyEventHandler = *const fn (ctx: *anyopaque, event: InputEvent) anyerror!bool;
 pub const RenderHandler = *const fn (ctx: *anyopaque, win: *WaylandWindow) anyerror!void;
 
 pub const WaylandWindow = if (builtin.os.tag == .linux) linux_impl.LinuxWaylandWindow else StubWaylandWindow;
@@ -480,7 +491,19 @@ pub const StubWaylandWindow = struct {
         return error.UnsupportedPlatform;
     }
 
+    pub fn hasIdleBuffer(_: *const StubWaylandWindow) bool {
+        return false;
+    }
+
+    pub fn requestRedraw(_: *StubWaylandWindow) void {}
+
+    pub fn clearRedraw(_: *StubWaylandWindow) void {}
+
     pub fn runEventLoop(_: *StubWaylandWindow, _: *anyopaque, _: EventHandler, _: RenderHandler) WaylandError!void {
+        return error.UnsupportedPlatform;
+    }
+
+    pub fn runEventLoopIfDirty(_: *StubWaylandWindow, _: *anyopaque, _: DirtyEventHandler, _: RenderHandler) WaylandError!void {
         return error.UnsupportedPlatform;
     }
 };
@@ -502,40 +525,92 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
         return cmsgAlign(@sizeOf(linux.cmsghdr)) + cmsgAlign(data_len);
     }
 
-    /// Reads an environment variable directly from `/proc/self/environ` (zero libc).
-    fn readProcEnviron(scratch: []u8) ?[]const u8 {
+    fn monotonicNowMs() i64 {
+        var ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+    }
+
+    /// Streams `/proc/self/environ` (zero libc, zero heap, handles arbitrarily large environments > 16 KiB).
+    pub fn resolveEnvSocketPath(out_buf: []u8) WireError![]const u8 {
         const fd_rc = linux.open("/proc/self/environ", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        if (linux.errno(fd_rc) != .SUCCESS) return null;
+        if (linux.errno(fd_rc) != .SUCCESS) return error.InvalidSocketPath;
         const fd: linux.fd_t = @intCast(fd_rc);
         defer _ = linux.close(fd);
 
-        var total: usize = 0;
-        while (total < scratch.len) {
-            const n_rc = linux.read(fd, scratch[total..].ptr, scratch.len - total);
+        var runtime_buf: [256]u8 = undefined;
+        var runtime_len: ?usize = null;
+        var display_buf: [256]u8 = undefined;
+        var display_len: ?usize = null;
+
+        var chunk: [4096]u8 = undefined;
+        var filled: usize = 0;
+        var skip_until_nul = false;
+
+        while (true) {
+            const n_rc = linux.read(fd, chunk[filled..].ptr, chunk.len - filled);
             const err = linux.errno(n_rc);
             if (err == .INTR) continue;
             if (err != .SUCCESS) break;
-            if (n_rc == 0) break;
-            total += n_rc;
-        }
-        return scratch[0..total];
-    }
+            const n: usize = n_rc;
+            filled += n;
 
-    fn lookupEnv(environ_blob: []const u8, key: []const u8) ?[]const u8 {
-        var it = std.mem.splitScalar(u8, environ_blob, 0);
-        while (it.next()) |entry| {
-            if (entry.len > key.len and std.mem.startsWith(u8, entry, key) and entry[key.len] == '=') {
-                return entry[key.len + 1 ..];
+            var start: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, chunk[0..filled], start, 0)) |nul_pos| {
+                if (!skip_until_nul) {
+                    const entry = chunk[start..nul_pos];
+                    if (runtime_len == null and std.mem.startsWith(u8, entry, "XDG_RUNTIME_DIR=")) {
+                        const val = entry["XDG_RUNTIME_DIR=".len..];
+                        if (val.len <= runtime_buf.len) {
+                            @memcpy(runtime_buf[0..val.len], val);
+                            runtime_len = val.len;
+                        }
+                    } else if (display_len == null and std.mem.startsWith(u8, entry, "WAYLAND_DISPLAY=")) {
+                        const val = entry["WAYLAND_DISPLAY=".len..];
+                        if (val.len <= display_buf.len) {
+                            @memcpy(display_buf[0..val.len], val);
+                            display_len = val.len;
+                        }
+                    }
+                }
+                skip_until_nul = false;
+                start = nul_pos + 1;
+            }
+
+            if (n == 0) {
+                if (!skip_until_nul and start < filled) {
+                    const entry = chunk[start..filled];
+                    if (runtime_len == null and std.mem.startsWith(u8, entry, "XDG_RUNTIME_DIR=")) {
+                        const val = entry["XDG_RUNTIME_DIR=".len..];
+                        if (val.len <= runtime_buf.len) {
+                            @memcpy(runtime_buf[0..val.len], val);
+                            runtime_len = val.len;
+                        }
+                    } else if (display_len == null and std.mem.startsWith(u8, entry, "WAYLAND_DISPLAY=")) {
+                        const val = entry["WAYLAND_DISPLAY=".len..];
+                        if (val.len <= display_buf.len) {
+                            @memcpy(display_buf[0..val.len], val);
+                            display_len = val.len;
+                        }
+                    }
+                }
+                break;
+            }
+
+            if (runtime_len != null and display_len != null) break;
+
+            const rem = filled - start;
+            if (rem == chunk.len) {
+                skip_until_nul = true;
+                filled = 0;
+            } else {
+                if (rem > 0 and start > 0) std.mem.copyForwards(u8, chunk[0..rem], chunk[start..filled]);
+                filled = rem;
             }
         }
-        return null;
-    }
 
-    pub fn resolveEnvSocketPath(out_buf: []u8) WireError![]const u8 {
-        var env_buf: [16384]u8 = undefined;
-        const blob = readProcEnviron(&env_buf) orelse return error.InvalidSocketPath;
-        const runtime = lookupEnv(blob, "XDG_RUNTIME_DIR");
-        const display = lookupEnv(blob, "WAYLAND_DISPLAY");
+        const runtime: ?[]const u8 = if (runtime_len) |l| runtime_buf[0..l] else null;
+        const display: ?[]const u8 = if (display_len) |l| display_buf[0..l] else null;
         return resolveSocketPath(out_buf, runtime, display);
     }
 
@@ -801,18 +876,25 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
         needs_render: bool = true,
         sync_done: bool = false,
 
-        // Input tracking
+        // Input tracking & key repeat
         pointer_pos: Point = Point.zero,
         modifiers: KeyModifiers = KeyModifiers.none,
+        caps_lock: bool = false,
         seat_caps: u32 = 0,
+        repeat_rate: i32 = 25,
+        repeat_delay_ms: i32 = 400,
+        repeat_keycode: ?u32 = null,
+        repeat_next_ms: i64 = 0,
 
-        // Backing shared memory buffer
-        shm: ShmBuffer = .{},
+        // Double-buffered shared memory slots so redraws never overwrite a buffer held by the compositor.
+        shm_slots: [2]?ShmBuffer = .{ null, null },
+        active_shm_slot: ?usize = null,
         rx_buf: std.ArrayList(u8) = .empty,
 
         // Callback hooks active during dispatch
         active_ctx: ?*anyopaque = null,
         active_on_event: ?EventHandler = null,
+        active_on_dirty_event: ?DirtyEventHandler = null,
 
         fn allocId(self: *WaylandWindow) u32 {
             const id = self.next_id;
@@ -865,8 +947,8 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
             try self.sendSetAppId(self.xdg_toplevel_id, "zgpui.workbench");
             try self.sendSurfaceCommit(self.surface_id);
 
-            // 3. Allocate initial shared-memory buffer and wait for initial configure (bounded timeout)
-            try self.recreateShmBuffer(self.width, self.height);
+            // 3. Allocate initial shared-memory buffer slot 0 and wait for initial configure (bounded timeout)
+            self.shm_slots[0] = try self.createShmBuffer(self.width, self.height);
 
             var wait_rounds: usize = 0;
             while (!self.configured and !self.closed and wait_rounds < 20) : (wait_rounds += 1) {
@@ -877,7 +959,13 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
         }
 
         pub fn deinit(self: *WaylandWindow) void {
-            self.shm.destroy(self.sock_fd);
+            for (&self.shm_slots) |*slot| {
+                if (slot.*) |*buf| {
+                    buf.destroy(self.sock_fd);
+                    slot.* = null;
+                }
+            }
+            self.active_shm_slot = null;
             if (self.sock_fd >= 0) {
                 _ = linux.close(self.sock_fd);
                 self.sock_fd = -1;
@@ -1005,9 +1093,7 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
             try sendBytesWithOptionalFd(self.sock_fd, enc.written(), null);
         }
 
-        fn recreateShmBuffer(self: *WaylandWindow, w: u32, h: u32) WaylandError!void {
-            self.shm.destroy(self.sock_fd);
-
+        fn createShmBuffer(self: *WaylandWindow, w: u32, h: u32) WaylandError!ShmBuffer {
             const safe_w: u32 = std.math.clamp(w, 1, max_surface_dim);
             const safe_h: u32 = std.math.clamp(h, 1, max_surface_dim);
             const stride: u32 = std.math.mul(u32, safe_w, 4) catch return error.MessageTooLarge;
@@ -1059,7 +1145,7 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
             _ = try enc2.finish(s2);
             try sendBytesWithOptionalFd(self.sock_fd, enc2.written(), null);
 
-            self.shm = .{
+            return .{
                 .memfd = mfd,
                 .pool_id = pool_id,
                 .buffer_id = buffer_id,
@@ -1071,79 +1157,132 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
             };
         }
 
-        /// Copy a BGRA8 / XRGB8888 pixel buffer into the Wayland SHM pool and commit to the surface.
-        pub fn presentBgra(self: *WaylandWindow, bgra_pixels: []const u8) WaylandError!void {
-            if (self.shm.width != self.width or self.shm.height != self.height or self.shm.mapping == null) {
-                try self.recreateShmBuffer(self.width, self.height);
+        /// Returns true if at least one SHM buffer slot is free (idle or unallocated).
+        pub fn hasIdleBuffer(self: *const WaylandWindow) bool {
+            for (self.shm_slots) |slot| {
+                if (slot) |buf| {
+                    if (!buf.busy) return true;
+                } else {
+                    return true;
+                }
             }
-            const dst = self.shm.mapping orelse return error.MmapFailed;
+            return false;
+        }
+
+        pub fn requestRedraw(self: *WaylandWindow) void {
+            self.needs_render = true;
+        }
+
+        pub fn clearRedraw(self: *WaylandWindow) void {
+            self.needs_render = false;
+        }
+
+        /// Pick an idle SHM slot matching `(self.width, self.height)`, allocating/recreating a non-busy
+        /// slot as needed. Returns `error.BufferBusy` if both slots are still held by the compositor.
+        fn acquireIdleShmSlot(self: *WaylandWindow) WaylandError!usize {
+            // Pass 1: reuse an already-allocated idle slot of the exact current dimensions.
+            for (self.shm_slots, 0..) |slot, i| {
+                if (slot) |buf| {
+                    if (!buf.busy and buf.width == self.width and buf.height == self.height and buf.mapping != null) {
+                        return i;
+                    }
+                }
+            }
+            // Pass 2: allocate into an empty slot, or replace an idle stale-sized slot.
+            for (&self.shm_slots, 0..) |*slot, i| {
+                if (slot.*) |*buf| {
+                    if (buf.busy) continue;
+                    buf.destroy(self.sock_fd);
+                    slot.* = null;
+                }
+                slot.* = try self.createShmBuffer(self.width, self.height);
+                return i;
+            }
+            return error.BufferBusy;
+        }
+
+        fn attachDamageCommit(self: *WaylandWindow, buf: *ShmBuffer) WaylandError!void {
+            var out: [96]u8 = undefined;
+            var enc = WireEncoder.init(&out);
+
+            const s1 = try enc.begin(self.surface_id, proto.wl_surface_attach);
+            try enc.writeU32(buf.buffer_id);
+            try enc.writeI32(0);
+            try enc.writeI32(0);
+            _ = try enc.finish(s1);
+
+            const s2 = try enc.begin(self.surface_id, proto.wl_surface_damage);
+            try enc.writeI32(0);
+            try enc.writeI32(0);
+            try enc.writeI32(@intCast(buf.width));
+            try enc.writeI32(@intCast(buf.height));
+            _ = try enc.finish(s2);
+
+            const s3 = try enc.begin(self.surface_id, proto.wl_surface_commit);
+            _ = try enc.finish(s3);
+
+            try sendBytesWithOptionalFd(self.sock_fd, enc.written(), null);
+            buf.busy = true;
+            self.needs_render = false;
+        }
+
+        /// Copy a BGRA8 / XRGB8888 pixel buffer into an idle Wayland SHM slot and commit to the surface.
+        pub fn presentBgra(self: *WaylandWindow, bgra_pixels: []const u8) WaylandError!void {
+            const dst = try self.shmPixelsMut();
             const copy_len = @min(dst.len, bgra_pixels.len);
             @memcpy(dst[0..copy_len], bgra_pixels[0..copy_len]);
-
-            var out: [96]u8 = undefined;
-            var enc = WireEncoder.init(&out);
-
-            const s1 = try enc.begin(self.surface_id, proto.wl_surface_attach);
-            try enc.writeU32(self.shm.buffer_id);
-            try enc.writeI32(0);
-            try enc.writeI32(0);
-            _ = try enc.finish(s1);
-
-            const s2 = try enc.begin(self.surface_id, proto.wl_surface_damage);
-            try enc.writeI32(0);
-            try enc.writeI32(0);
-            try enc.writeI32(@intCast(self.width));
-            try enc.writeI32(@intCast(self.height));
-            _ = try enc.finish(s2);
-
-            const s3 = try enc.begin(self.surface_id, proto.wl_surface_commit);
-            _ = try enc.finish(s3);
-
-            try sendBytesWithOptionalFd(self.sock_fd, enc.written(), null);
-            self.shm.busy = true;
-            self.needs_render = false;
+            try self.commitShm();
         }
 
-        /// Expose the mapped SHM pixel buffer directly so `SoftGpu.copyToBgra(dst)` writes zero-copy.
+        /// Acquire an idle mapped SHM pixel buffer directly so `SoftGpu.copyToBgra(dst)` writes zero-copy
+        /// without overwriting any buffer currently held by the compositor.
         pub fn shmPixelsMut(self: *WaylandWindow) WaylandError![]u8 {
-            if (self.shm.width != self.width or self.shm.height != self.height or self.shm.mapping == null) {
-                try self.recreateShmBuffer(self.width, self.height);
+            if (self.active_shm_slot) |idx| {
+                if (self.shm_slots[idx]) |*buf| {
+                    if (!buf.busy and buf.width == self.width and buf.height == self.height) {
+                        if (buf.mapping) |m| return m;
+                    }
+                }
+                self.active_shm_slot = null;
             }
-            return self.shm.mapping orelse return error.MmapFailed;
+            const idx = try self.acquireIdleShmSlot();
+            self.active_shm_slot = idx;
+            return self.shm_slots[idx].?.mapping orelse return error.MmapFailed;
         }
 
-        /// Commit the already-filled SHM buffer directly to the Wayland surface.
+        /// Commit the acquired idle SHM buffer to the Wayland surface and mark it busy until `wl_buffer.release`.
         pub fn commitShm(self: *WaylandWindow) WaylandError!void {
-            var out: [96]u8 = undefined;
-            var enc = WireEncoder.init(&out);
-
-            const s1 = try enc.begin(self.surface_id, proto.wl_surface_attach);
-            try enc.writeU32(self.shm.buffer_id);
-            try enc.writeI32(0);
-            try enc.writeI32(0);
-            _ = try enc.finish(s1);
-
-            const s2 = try enc.begin(self.surface_id, proto.wl_surface_damage);
-            try enc.writeI32(0);
-            try enc.writeI32(0);
-            try enc.writeI32(@intCast(self.width));
-            try enc.writeI32(@intCast(self.height));
-            _ = try enc.finish(s2);
-
-            const s3 = try enc.begin(self.surface_id, proto.wl_surface_commit);
-            _ = try enc.finish(s3);
-
-            try sendBytesWithOptionalFd(self.sock_fd, enc.written(), null);
-            self.shm.busy = true;
-            self.needs_render = false;
+            const idx = self.active_shm_slot orelse try self.acquireIdleShmSlot();
+            const buf = &(self.shm_slots[idx] orelse return error.MmapFailed);
+            if (buf.busy) return error.BufferBusy;
+            try self.attachDamageCommit(buf);
+            self.active_shm_slot = null;
         }
 
         fn emitEvent(self: *WaylandWindow, ev: InputEvent) void {
+            if (self.active_on_dirty_event) |cb| {
+                if (self.active_ctx) |ctx| {
+                    const dirty = cb(ctx, ev) catch false;
+                    if (dirty) self.needs_render = true;
+                }
+                return;
+            }
             self.needs_render = true;
             if (self.active_on_event) |cb| {
                 if (self.active_ctx) |ctx| {
                     cb(ctx, ev) catch {};
                 }
+            }
+        }
+
+        fn emitEvdevKey(self: *WaylandWindow, keycode: u32) void {
+            const mapped = mapEvdevKeycodeWithCaps(keycode, self.modifiers, self.caps_lock);
+            if (mapped.keystroke.key != .unknown) {
+                self.emitEvent(.{ .key_down = mapped.keystroke });
+            }
+            if (mapped.text_byte) |ch| {
+                const text_slice = [_]u8{ch};
+                self.emitEvent(.{ .text_input = &text_slice });
             }
         }
 
@@ -1276,7 +1415,16 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
                 {
                     self.width = self.pending_width;
                     self.height = self.pending_height;
-                    try self.recreateShmBuffer(self.width, self.height);
+                    // Destroy only idle stale-sized slots; busy slots stay intact until wl_buffer.release.
+                    self.active_shm_slot = null;
+                    for (&self.shm_slots) |*slot| {
+                        if (slot.*) |*buf| {
+                            if (!buf.busy and (buf.width != self.width or buf.height != self.height)) {
+                                buf.destroy(self.sock_fd);
+                                slot.* = null;
+                            }
+                        }
+                    }
                     self.emitEvent(.{ .resize = .{
                         .size = .{
                             .width = @floatFromInt(self.width),
@@ -1289,9 +1437,19 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
                 return;
             }
 
-            if (hdr.object_id == self.shm.buffer_id and hdr.opcode == proto.wl_buffer_ev_release) {
-                self.shm.busy = false;
-                return;
+            if (hdr.opcode == proto.wl_buffer_ev_release) {
+                for (&self.shm_slots) |*slot| {
+                    if (slot.*) |*buf| {
+                        if (buf.buffer_id != 0 and hdr.object_id == buf.buffer_id) {
+                            buf.busy = false;
+                            if (buf.width != self.width or buf.height != self.height) {
+                                buf.destroy(self.sock_fd);
+                                slot.* = null;
+                            }
+                            return;
+                        }
+                    }
+                }
             }
 
             if (hdr.object_id == self.seat_id and hdr.opcode == proto.wl_seat_ev_capabilities) {
@@ -1318,6 +1476,12 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
                         self.pointer_pos = .{ .x = sx, .y = sy };
                         self.emitEvent(.{ .mouse_move = .{ .pos = self.pointer_pos, .modifiers = self.modifiers } });
                     },
+                    proto.wl_pointer_ev_leave => {
+                        _ = try dec.readU32(); // serial
+                        _ = try dec.readU32(); // surface
+                        self.pointer_pos = .{ .x = -1.0, .y = -1.0 };
+                        self.emitEvent(.{ .mouse_move = .{ .pos = self.pointer_pos, .modifiers = self.modifiers } });
+                    },
                     proto.wl_pointer_ev_motion => {
                         _ = try dec.readU32(); // time
                         const sx = fixedToFloat(try dec.readI32());
@@ -1331,9 +1495,10 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
                         const btn_code = try dec.readU32();
                         const state = try dec.readU32();
                         const btn: MouseButton = switch (btn_code) {
+                            proto.btn_left => .left,
                             proto.btn_right => .right,
                             proto.btn_middle => .middle,
-                            else => .left,
+                            else => return,
                         };
                         if (state == 1) {
                             self.emitEvent(.{ .mouse_down = .{
@@ -1382,19 +1547,28 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
                     },
                     proto.wl_keyboard_ev_leave => {
                         self.modifiers = KeyModifiers.none;
+                        self.caps_lock = false;
+                        self.repeat_keycode = null;
                         self.emitEvent(.{ .focus_changed = false });
                     },
                     proto.wl_keyboard_ev_modifiers => {
                         _ = try dec.readU32(); // serial
                         const depressed = try dec.readU32();
-                        _ = try dec.readU32(); // latched
-                        _ = try dec.readU32(); // locked
+                        const latched = try dec.readU32();
+                        const locked = try dec.readU32();
                         _ = try dec.readU32(); // group
-                        // Standard XKB mod bits: Shift=1<<0, Control=1<<2, Mod1/Alt=1<<3, Mod4/Super=1<<6
-                        self.modifiers.shift = (depressed & (1 << 0)) != 0;
-                        self.modifiers.ctrl = (depressed & (1 << 2)) != 0;
-                        self.modifiers.alt = (depressed & (1 << 3)) != 0;
-                        self.modifiers.meta = (depressed & (1 << 6)) != 0;
+                        const effective = depressed | latched;
+                        // Standard XKB mod bits: Shift=1<<0, Lock=1<<1, Control=1<<2, Mod1/Alt=1<<3, Mod4/Super=1<<6
+                        self.modifiers.shift = (effective & (1 << 0)) != 0;
+                        self.caps_lock = (locked & (1 << 1)) != 0;
+                        self.modifiers.ctrl = (effective & (1 << 2)) != 0;
+                        self.modifiers.alt = (effective & (1 << 3)) != 0;
+                        self.modifiers.meta = (effective & (1 << 6)) != 0;
+                    },
+                    proto.wl_keyboard_ev_repeat_info => {
+                        self.repeat_rate = try dec.readI32();
+                        self.repeat_delay_ms = try dec.readI32();
+                        if (self.repeat_rate <= 0) self.repeat_keycode = null;
                     },
                     proto.wl_keyboard_ev_key => {
                         _ = try dec.readU32(); // serial
@@ -1404,23 +1578,34 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
                         const pressed = (state == 1);
 
                         // Also track direct modifier scancodes in case compositor sends key before modifiers event.
-                        switch (keycode) {
-                            42, 54 => self.modifiers.shift = pressed,
-                            29, 97 => self.modifiers.ctrl = pressed,
-                            56, 100 => self.modifiers.alt = pressed,
-                            125, 126 => self.modifiers.meta = pressed,
-                            else => {},
-                        }
+                        const is_modifier_key = switch (keycode) {
+                            42, 54 => blk: {
+                                self.modifiers.shift = pressed;
+                                break :blk true;
+                            },
+                            29, 97 => blk: {
+                                self.modifiers.ctrl = pressed;
+                                break :blk true;
+                            },
+                            56, 100 => blk: {
+                                self.modifiers.alt = pressed;
+                                break :blk true;
+                            },
+                            125, 126 => blk: {
+                                self.modifiers.meta = pressed;
+                                break :blk true;
+                            },
+                            else => false,
+                        };
 
                         if (pressed) {
-                            const mapped = mapEvdevKeycode(keycode, self.modifiers);
-                            if (mapped.keystroke.key != .unknown) {
-                                self.emitEvent(.{ .key_down = mapped.keystroke });
+                            self.emitEvdevKey(keycode);
+                            if (!is_modifier_key and self.repeat_rate > 0 and self.repeat_delay_ms >= 0) {
+                                self.repeat_keycode = keycode;
+                                self.repeat_next_ms = monotonicNowMs() + @as(i64, self.repeat_delay_ms);
                             }
-                            if (mapped.text_byte) |ch| {
-                                const text_slice = [_]u8{ch};
-                                self.emitEvent(.{ .text_input = &text_slice });
-                            }
+                        } else if (self.repeat_keycode == keycode) {
+                            self.repeat_keycode = null;
                         }
                     },
                     else => {},
@@ -1430,6 +1615,8 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
         }
 
         /// Event-driven main loop: sleeps indefinitely in `poll()` when idle (0% idle CPU).
+        /// Backwards-compatible `EventHandler` marks dirty on every input event; prefer
+        /// `runEventLoopIfDirty` to avoid unnecessary full-frame redraws on pure mouse-move.
         pub fn runEventLoop(
             self: *WaylandWindow,
             ctx: *anyopaque,
@@ -1438,17 +1625,74 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
         ) WaylandError!void {
             self.active_ctx = ctx;
             self.active_on_event = on_event;
+            self.active_on_dirty_event = null;
             defer {
                 self.active_ctx = null;
                 self.active_on_event = null;
             }
+            return self.runEventLoopInternal(ctx, on_render);
+        }
 
+        /// Dirty-aware event-driven main loop: only triggers `on_render` when `on_event` returns `true`
+        /// (or after configure/resize), skipping full-frame redraws on no-op mouse motion while keeping
+        /// 0% idle CPU when no events or key repeats are pending.
+        pub fn runEventLoopIfDirty(
+            self: *WaylandWindow,
+            ctx: *anyopaque,
+            on_event: DirtyEventHandler,
+            on_render: RenderHandler,
+        ) WaylandError!void {
+            self.active_ctx = ctx;
+            self.active_on_event = null;
+            self.active_on_dirty_event = on_event;
+            defer {
+                self.active_ctx = null;
+                self.active_on_dirty_event = null;
+            }
+            return self.runEventLoopInternal(ctx, on_render);
+        }
+
+        fn runEventLoopInternal(self: *WaylandWindow, ctx: *anyopaque, on_render: RenderHandler) WaylandError!void {
             while (!self.closed) {
-                if (self.needs_render) {
-                    on_render(ctx, self) catch return error.ProtocolError;
+                if (self.needs_render and self.configured and self.hasIdleBuffer()) {
+                    on_render(ctx, self) catch |err| {
+                        if (err == error.BufferBusy) {
+                            self.needs_render = true;
+                        } else {
+                            return error.ProtocolError;
+                        }
+                    };
                 }
-                // Block until the Wayland compositor sends an event (0% CPU when idle).
-                _ = try self.pollAndDispatch(-1);
+
+                var poll_timeout_ms: i32 = -1;
+                if (self.repeat_keycode) |kc| {
+                    if (self.repeat_rate > 0) {
+                        const now = monotonicNowMs();
+                        const interval_ms: i64 = @max(@as(i64, 1), @divTrunc(@as(i64, 1000), @as(i64, self.repeat_rate)));
+                        if (now >= self.repeat_next_ms) {
+                            self.repeat_next_ms = now + interval_ms;
+                            self.emitEvdevKey(kc);
+                            continue;
+                        }
+                        const rem = self.repeat_next_ms - now;
+                        poll_timeout_ms = @intCast(@min(rem, @as(i64, std.math.maxInt(i32))));
+                    }
+                }
+
+                // Block until the Wayland compositor sends an event or the key-repeat deadline fires.
+                const got_msg = try self.pollAndDispatch(poll_timeout_ms);
+                if (!got_msg) {
+                    if (self.repeat_keycode) |kc| {
+                        if (self.repeat_rate > 0) {
+                            const now = monotonicNowMs();
+                            if (now >= self.repeat_next_ms) {
+                                const interval_ms: i64 = @max(@as(i64, 1), @divTrunc(@as(i64, 1000), @as(i64, self.repeat_rate)));
+                                self.repeat_next_ms = now + interval_ms;
+                                self.emitEvdevKey(kc);
+                            }
+                        }
+                    }
+                }
             }
         }
     };
@@ -1769,4 +2013,179 @@ test "wayland hardening: framed message isolation, hostile configure clamping, P
     const drained = try win.pollAndDispatch(100);
     try std.testing.expect(drained);
     try std.testing.expect(win.closed);
+}
+
+test "wayland double-buffered SHM tracks busy/release and render-if-dirty skips no-op mouse moves" {
+    if (builtin.os.tag != .linux) return;
+    const linux = std.os.linux;
+
+    var sv: [2]linux.fd_t = .{ -1, -1 };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv)));
+    const client_fd = sv[0];
+    const server_fd = sv[1];
+    defer _ = linux.close(server_fd);
+
+    var win: WaylandWindow = .{
+        .allocator = std.testing.allocator,
+        .sock_fd = client_fd,
+        .width = 4,
+        .height = 4,
+        .compositor_id = 2,
+        .shm_id = 3,
+        .xdg_wm_base_id = 4,
+        .seat_id = 5,
+        .surface_id = 6,
+        .xdg_surface_id = 7,
+        .xdg_toplevel_id = 8,
+        .pointer_id = 9,
+        .keyboard_id = 10,
+        .next_id = 11,
+        .configured = true,
+    };
+    defer win.deinit();
+
+    // Frame 1: acquires slot 0, writes 0x11, commits -> slot 0 becomes busy, slot 1 is still free.
+    const dst0 = try win.shmPixelsMut();
+    @memset(dst0, 0x11);
+    try win.commitShm();
+    try std.testing.expect(win.shm_slots[0] != null);
+    try std.testing.expect(win.shm_slots[0].?.busy);
+    try std.testing.expect(win.shm_slots[1] == null);
+    try std.testing.expect(win.hasIdleBuffer());
+    const buf0_id = win.shm_slots[0].?.buffer_id;
+
+    // Frame 2 while slot 0 is still busy: acquires slot 1 with a distinct mapping & buffer_id; slot 0 bytes stay intact!
+    const dst1 = try win.shmPixelsMut();
+    try std.testing.expect(dst1.ptr != dst0.ptr);
+    @memset(dst1, 0x22);
+    try win.commitShm();
+    try std.testing.expect(win.shm_slots[1] != null);
+    try std.testing.expect(win.shm_slots[1].?.busy);
+    try std.testing.expect(win.shm_slots[1].?.buffer_id != buf0_id);
+    try std.testing.expectEqual(@as(u8, 0x11), win.shm_slots[0].?.mapping.?[0]);
+    try std.testing.expectEqual(@as(u8, 0x22), win.shm_slots[1].?.mapping.?[0]);
+    try std.testing.expect(!win.hasIdleBuffer());
+
+    // Frame 3 while BOTH slots are busy: must fail with error.BufferBusy rather than overwriting either slot!
+    try std.testing.expectError(error.BufferBusy, win.shmPixelsMut());
+
+    // Drain server socket (including passed memfds) so socket buffers don't fill.
+    var drain_buf: [512]u8 = undefined;
+    while (try linux_impl.recvBytesAndDrainFds(server_fd, &drain_buf, true)) |n| {
+        if (n == 0) break;
+    }
+
+    // Compositor releases slot 0 -> hasIdleBuffer becomes true and next draw reuses slot 0!
+    var rel_buf: [32]u8 = undefined;
+    var enc = WireEncoder.init(&rel_buf);
+    const s_rel = try enc.begin(buf0_id, proto.wl_buffer_ev_release);
+    _ = try enc.finish(s_rel);
+    try std.testing.expectEqual(enc.written().len, linux.write(server_fd, enc.written().ptr, enc.written().len));
+    _ = try win.pollAndDispatch(100);
+    try std.testing.expect(!win.shm_slots[0].?.busy);
+    try std.testing.expect(win.shm_slots[1].?.busy);
+    try std.testing.expect(win.hasIdleBuffer());
+
+    const dst0_reused = try win.shmPixelsMut();
+    try std.testing.expectEqual(dst0.ptr, dst0_reused.ptr);
+    @memset(dst0_reused, 0x33);
+    try win.commitShm();
+    try std.testing.expectEqual(@as(u8, 0x22), win.shm_slots[1].?.mapping.?[0]);
+
+    // Test dirty-aware dispatch: pure mouse motion returning false must NOT set needs_render!
+    const DirtyCap = struct {
+        motion_count: usize = 0,
+        button_count: usize = 0,
+        saw_leave: bool = false,
+        saw_caps_a: bool = false,
+        fn onDirtyEvent(ctx_ptr: *anyopaque, ev: InputEvent) anyerror!bool {
+            const c: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            switch (ev) {
+                .mouse_move => |m| {
+                    c.motion_count += 1;
+                    if (m.pos.x < 0.0 and m.pos.y < 0.0) {
+                        c.saw_leave = true;
+                        return true;
+                    }
+                    return false; // pure hoverless mouse-move -> skip repaint!
+                },
+                .mouse_down => {
+                    c.button_count += 1;
+                    return true;
+                },
+                .text_input => |txt| {
+                    if (std.mem.eql(u8, txt, "A")) c.saw_caps_a = true;
+                    return true;
+                },
+                else => return false,
+            }
+        }
+    };
+    var cap: DirtyCap = .{};
+    win.active_ctx = &cap;
+    win.active_on_dirty_event = DirtyCap.onDirtyEvent;
+    defer {
+        win.active_ctx = null;
+        win.active_on_dirty_event = null;
+    }
+
+    // 1. Send mouse motion + unknown BTN_SIDE (0x113) -> needs_render must remain false and button ignored!
+    win.needs_render = false;
+    var ev_buf: [256]u8 = undefined;
+    var enc2 = WireEncoder.init(&ev_buf);
+    const m1 = try enc2.begin(9, proto.wl_pointer_ev_motion);
+    try enc2.writeU32(1);
+    try enc2.writeI32(floatToFixed(50.0));
+    try enc2.writeI32(floatToFixed(60.0));
+    _ = try enc2.finish(m1);
+
+    const m2 = try enc2.begin(9, proto.wl_pointer_ev_button);
+    try enc2.writeU32(2);
+    try enc2.writeU32(2);
+    try enc2.writeU32(0x113); // BTN_SIDE (unknown, must be ignored!)
+    try enc2.writeU32(1);
+    _ = try enc2.finish(m2);
+
+    try std.testing.expectEqual(enc2.written().len, linux.write(server_fd, enc2.written().ptr, enc2.written().len));
+    _ = try win.pollAndDispatch(100);
+    try std.testing.expectEqual(@as(usize, 1), cap.motion_count);
+    try std.testing.expectEqual(@as(usize, 0), cap.button_count);
+    try std.testing.expect(!win.needs_render);
+
+    // 2. Send wl_pointer.leave + wl_keyboard.repeat_info + CapsLock + KEY_A -> marks dirty & emits 'A'!
+    var ev_buf2: [256]u8 = undefined;
+    var enc3 = WireEncoder.init(&ev_buf2);
+    const l1 = try enc3.begin(9, proto.wl_pointer_ev_leave);
+    try enc3.writeU32(3);
+    try enc3.writeU32(6);
+    _ = try enc3.finish(l1);
+
+    const r1 = try enc3.begin(10, proto.wl_keyboard_ev_repeat_info);
+    try enc3.writeI32(30);
+    try enc3.writeI32(250);
+    _ = try enc3.finish(r1);
+
+    const mod1 = try enc3.begin(10, proto.wl_keyboard_ev_modifiers);
+    try enc3.writeU32(4);
+    try enc3.writeU32(0); // depressed
+    try enc3.writeU32(0); // latched
+    try enc3.writeU32(1 << 1); // locked = CapsLock
+    try enc3.writeU32(0);
+    _ = try enc3.finish(mod1);
+
+    const k1 = try enc3.begin(10, proto.wl_keyboard_ev_key);
+    try enc3.writeU32(5);
+    try enc3.writeU32(10);
+    try enc3.writeU32(30); // KEY_A
+    try enc3.writeU32(1); // pressed
+    _ = try enc3.finish(k1);
+
+    try std.testing.expectEqual(enc3.written().len, linux.write(server_fd, enc3.written().ptr, enc3.written().len));
+    _ = try win.pollAndDispatch(100);
+    try std.testing.expect(cap.saw_leave);
+    try std.testing.expect(cap.saw_caps_a);
+    try std.testing.expectEqual(@as(i32, 30), win.repeat_rate);
+    try std.testing.expectEqual(@as(i32, 250), win.repeat_delay_ms);
+    try std.testing.expectEqual(@as(?u32, 30), win.repeat_keycode);
+    try std.testing.expect(win.needs_render);
 }
